@@ -1,0 +1,11 @@
+# 编译产物与工作目录
+kernel-src/
+out-tb320fc/
+build.log
+bin/
+__pycache__/
+*.pyc
+
+# 本地镜像与工具包
+*.img
+Magisk.apk

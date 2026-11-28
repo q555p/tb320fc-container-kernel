@@ -1,0 +1,84 @@
+# TB320FC 容器支持 GKI fragment —— v3 修正版
+# 目标 KMI: android12-5.10 (gen 9), 4KiB pages, aarch64
+# 基线: 原厂 boot.img 内嵌 ikconfig（5.10.233-android12-9-g9d81188ebb2f-ab178）
+# 原则: 只开编译期开关, 不改结构体/不导出新符号, 保持 KMI (kABI) 不变, vendor_dlkm 原厂模块照常加载
+# 排错: 若 build.sh 报某 CONFIG 不存在 / ABI symbol CRC 变化, 把那一行删掉重试即可, 不必整份推翻
+#
+# 命名空间符号说明（5.10 实测核对）:
+#   - MNT_NS 无独立 Kconfig 符号, mount 命名空间随 CONFIG_NAMESPACES=y 内置, 不可单独配置。
+#   - IPC_NS 有独立符号, 依赖 NAMESPACES && (SYSVIPC || POSIX_MQUEUE);
+#     原厂 SYSVIPC=n、POSIX_MQUEUE=n, 所以 IPC_NS 被隐藏、不出现。v3 已补齐这一依赖链。
+
+# ---- 命名空间 (DroidSpaces 致命项: PID_NS / USER_NS 原厂明确 is not set) ----
+CONFIG_NAMESPACES=y
+CONFIG_PID_NS=y
+CONFIG_UTS_NS=y
+CONFIG_NET_NS=y
+CONFIG_USER_NS=y
+# IPC 命名空间依赖链：先开 SYSVIPC / POSIX_MQUEUE，再开 IPC_NS
+CONFIG_SYSVIPC=y
+CONFIG_POSIX_MQUEUE=y
+CONFIG_IPC_NS=y
+CONFIG_SECCOMP=y
+CONFIG_SECCOMP_FILTER=y
+
+# ---- cgroups ----
+CONFIG_CGROUPS=y
+CONFIG_MEMCG=y
+CONFIG_BLK_CGROUP=y
+CONFIG_CGROUP_SCHED=y
+CONFIG_CGROUP_PIDS=y
+CONFIG_CGROUP_FREEZER=y
+CONFIG_CGROUP_DEVICE=y
+CONFIG_CGROUP_CPUACCT=y
+CONFIG_CPUSETS=y
+
+# ---- 网络 (NAT 模式 / bridge / veth) ----
+CONFIG_VETH=y
+CONFIG_BRIDGE=y
+CONFIG_BRIDGE_NETFILTER=y
+CONFIG_NETFILTER=y
+CONFIG_NETFILTER_ADVANCED=y
+CONFIG_NETFILTER_XT_MATCH_COMMENT=y
+CONFIG_IP_NF_IPTABLES=y
+CONFIG_IP_NF_FILTER=y
+CONFIG_IP_NF_NAT=y
+CONFIG_IP_NF_TARGET_MASQUERADE=y
+CONFIG_NF_CONNTRACK=y
+CONFIG_TUN=y
+
+# ---- 文件系统 / 容器存储 ----
+CONFIG_OVERLAY_FS=y
+CONFIG_FUSE_FS=y
+CONFIG_BPF_SYSCALL=y
+CONFIG_BPF_JIT=y
+CONFIG_CUSE=y
+CONFIG_EXT4_FS=y
+CONFIG_EXT4_FS_POSIX_ACL=y
+CONFIG_EXT4_FS_SECURITY=y
+CONFIG_BLK_DEV_LOOP=y
+# 风险标注: DEVTMPFS 用于满足 DroidSpaces 检查; 若开机后 /dev 节点异常, 先单独关闭此项复测
+CONFIG_DEVTMPFS=y
+CONFIG_TMPFS=y
+CONFIG_TMPFS_POSIX_ACL=y
+CONFIG_UNIX98_PTYS=y
+
+# ---- 内核可观测 / 模块 (KernelSU 依赖) ----
+CONFIG_MODULES=y
+CONFIG_MODULE_UNLOAD=y
+CONFIG_KPROBES=y
+CONFIG_KPROBE_EVENTS=y
+CONFIG_UPROBES=y
+CONFIG_UPROBE_EVENTS=y
+CONFIG_BPF_EVENTS=y
+CONFIG_FTRACE=y
+# 注意: 不要开 CONFIG_DEBUG_INFO_BTF, 除非编译环境装了 pahole, 否则 build.sh 会直接报错
+
+# ---- 可选网络/文件服务 (删掉不影响容器) ----
+CONFIG_WIREGUARD=y
+CONFIG_TCP_CONG_ADVANCED=y
+CONFIG_TCP_CONG_BBR=y
+CONFIG_CIFS=y
+
+# ---- KernelSU 集成时由 build-local.sh 追加 ----
+# CONFIG_KSU=y

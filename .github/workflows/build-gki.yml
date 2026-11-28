@@ -1,0 +1,75 @@
+# 放到仓库 .github/workflows/build-gki.yml 即可运行
+# GitHub Actions 海外 runner 可直连 android.googlesource.com, 不用准备本地大机器
+name: Build TB320FC container GKI kernel
+
+on:
+  workflow_dispatch:
+    inputs:
+      integrate_ksu:
+        description: '是否集成 KernelSU (保住 root)'
+        required: true
+        default: '1'
+        type: choice
+        options: ['1', '0']
+      ksu_ref:
+        description: 'KernelSU 分支/tag'
+        required: true
+        default: 'main'
+      manifest_branch:
+        description: 'ACK manifest 分支'
+        required: true
+        default: 'common-android12-5.10'
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 加 swap (GKI LTO=thin 在 16G runner 上需要)
+        run: |
+          sudo fallocate -l 12G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          free -h
+          df -h
+
+      - name: 安装依赖
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq git-core gnupg flex bison build-essential \
+            zip curl zlib1g-dev libc6-dev-i386 libncurses5 libssl-dev \
+            libxml2-utils xsltproc unzip python3 bc device-tree-compiler \
+            ccache liblz4-tool zstd unzip
+          ccache -M 20G
+
+      - name: 编译 (调用仓库内 build-local.sh)
+        env:
+          MANIFEST_URL: https://android.googlesource.com/kernel/manifest
+          MANIFEST_BRANCH: ${{ inputs.manifest_branch }}
+          REPO_URL: https://github.com/aosp-mirror/tools_repo.git
+          LTO: thin
+          INTEGRATE_KSU: ${{ inputs.integrate_ksu }}
+          KSU_REF: ${{ inputs.ksu_ref }}
+          WORK: ${{ github.workspace }}/kernel-src
+          OUT_DIR: ${{ github.workspace }}/out-tb320fc
+        run: |
+          chmod +x build-local.sh
+          ./build-local.sh
+
+      - name: 上传内核产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: tb320fc-android12-5.10-container-kernel
+          path: |
+            out-tb320fc/
+            build.log
+          if-no-files-found: error
+
+      - name: 提示
+        run: |
+          echo "产物只有裸内核 Image/Image.gz, 不是可直接刷的 boot.img。"
+          echo "下载 artifact 后, 在 PC 上准备【本机原厂 boot.img】, 执行:"
+          echo "  ./make-boot.sh --kernel out-tb320fc/Image --stock 原厂boot.img --out tb320fc-container-boot.img"
