@@ -149,14 +149,34 @@ BUILD_CONFIG=common/build.config.gki.aarch64 LTO="$LTO" build/build.sh 2>&1 | te
 # ---- 6. 收集产物 ----
 log "收集内核产物"
 mkdir -p "$OUT_DIR"
-KIMG="$(find "$WORK/out" -type f \( -name Image -o -name Image.gz -o -name Image.lz4 \) \
+
+# ACK build.sh 的产物根可能是 OUT_DIR, 也可能落在源码树内 out/, 两个位置都搜。
+SEARCH_ROOTS=("$OUT_DIR" "$WORK/out")
+log "产物搜索根: ${SEARCH_ROOTS[*]}"
+for d in "${SEARCH_ROOTS[@]}"; do
+  if [ -d "$d" ]; then
+    echo "--- $d 下的 Image / Module.symvers ---"
+    find "$d" -maxdepth 5 -type f \( -name 'Image*' -o -name 'Module.symvers' \) \
+      -printf '%p (%s B)\n' 2>/dev/null | sort
+  else
+    echo "目录不存在: $d"
+  fi
+done
+
+KIMG="$(find "${SEARCH_ROOTS[@]}" -type f \( -name Image -o -name Image.gz -o -name Image.lz4 \) \
         -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -1 | cut -d' ' -f2- || true)"
-[ -n "$KIMG" ] || die "没找到 Image/Image.gz, 检查 build.log 里编译是否真的成功"
+if [ -z "$KIMG" ]; then
+  echo "!!! 候选根内未命中任何 Image; 以下为 out 目录树便于定位:"
+  for d in "${SEARCH_ROOTS[@]}"; do
+    [ -d "$d" ] && find "$d" -maxdepth 5 -printf '%y %p\n' 2>/dev/null | head -100
+  done
+  die "没找到 Image/Image.gz, 见上面目录树; 也请核对 build.log 里 Image/OBJCOPY 段是否真的成功"
+fi
 cp -f "$KIMG" "$OUT_DIR/"
 echo "$KIMG" > "$OUT_DIR/SOURCE_KERNEL_PATH.txt"
 
 # ABI / KMI 自检: 配置改动不应改变 KMI 符号 CRC
-SYM="$(find "$WORK/out" -name Module.symvers -type f 2>/dev/null | head -1 || true)"
+SYM="$(find "${SEARCH_ROOTS[@]}" -name Module.symvers -type f 2>/dev/null | head -1 || true)"
 [ -n "$SYM" ] && cp -f "$SYM" "$OUT_DIR/Module.symvers"
 cp -f "$DEFCONFIG" "$OUT_DIR/gki_defconfig.merged"
 cp -f "$DEFCONFIG.orig" "$OUT_DIR/gki_defconfig.orig"
