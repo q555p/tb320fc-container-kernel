@@ -27,6 +27,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: 释放磁盘空间 (清理 runner 预装大件)
+        run: |
+          set -x
+          echo "--- 清理前 ---"; df -h
+          # runner 自带的 Docker 镜像/卷、.NET、Android SDK、Haskell/Julia、Node/Go/Ruby 缓存
+          # 编 GKI 内核用不到这些; 预留空间给源码树 + out 中间件 + vmlinux 链接临时文件
+          docker system prune -af --volumes 2>/dev/null || true
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/julia* \
+            /opt/hostedtoolcache/Node /opt/hostedtoolcache/Go /opt/hostedtoolcache/Ruby \
+            /opt/hostedtoolcache/.NET /usr/local/lib/node_modules 2>/dev/null || true
+          sudo rm -rf ~/.cache/pip ~/.cache/ccache /tmp/* 2>/dev/null || true
+          sudo apt-get clean
+          echo "--- 清理后 ---"; df -h
+
       - name: 加 swap (兜底, 创建失败不阻断编译)
         run: |
           set -x
@@ -35,12 +49,14 @@ jobs:
           if swapon --show | grep -q .; then
             echo "已有 swap, 跳过创建"
             free -h
+            df -h
             exit 0
           fi
           sudo swapoff -a 2>/dev/null || true
           sudo rm -f /swapfile
           # 用 dd 兜底: fallocate 在 runner overlayfs 上可能报 Operation not supported
-          sudo dd if=/dev/zero of=/swapfile bs=1M count=8192 status=none
+          # 4G 即可防链接期 OOM; 避免 8G swap 进一步吃紧根分区
+          sudo dd if=/dev/zero of=/swapfile bs=1M count=4096 status=none
           sudo chmod 600 /swapfile
           sudo mkswap /swapfile
           # swapon 若被 runner 权限限制, 降级为警告而非直接失败
@@ -55,7 +71,8 @@ jobs:
             zip curl zlib1g-dev libc6-dev-i386 libncurses5 libssl-dev \
             libxml2-utils xsltproc unzip python3 bc device-tree-compiler \
             ccache liblz4-tool zstd unzip
-          ccache -M 20G
+          # 单次冷构建 ccache 命中率低, 上限压到 2G, 避免缓存挤占磁盘
+          ccache -M 2G || true
 
       - name: 编译 (调用仓库内 build-local.sh)
         env:
