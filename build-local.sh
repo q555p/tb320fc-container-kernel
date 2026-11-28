@@ -165,7 +165,23 @@ mkdir -p "$OUT_DIR"
 
 # ACK build.sh 的产物根可能是 OUT_DIR, 也可能落在源码树内 out/, 两个位置都搜。
 SEARCH_ROOTS=("$OUT_DIR" "$WORK/out")
-log "产物搜索根: ${SEARCH_ROOTS[*]}"
+# 干净发布目录：只放换核/复核必需文件，避免把 vmlinux/vmlinux.o/headers/source 整树打进 artifact
+REL_DIR="$OUT_DIR/release"
+rm -rf "$REL_DIR"; mkdir -p "$REL_DIR"
+
+# 取候选路径中第一个存在的文件
+pick() {
+  for p in "$@"; do [ -f "$p" ] && { printf '%s\n' "$p"; return 0; }; done
+  return 1
+}
+# 复制到 OUT_DIR（旧兼容）与 REL_DIR（发布包）
+rel_cp() {
+  local src="$1" name="$2"
+  [ -n "$src" ] && [ -f "$src" ] || return 0
+  cp -f "$src" "$OUT_DIR/$name"
+  cp -f "$src" "$REL_DIR/$name"
+}
+
 for d in "${SEARCH_ROOTS[@]}"; do
   if [ -d "$d" ]; then
     echo "--- $d 下的 Image / Module.symvers ---"
@@ -188,19 +204,44 @@ fi
 cp -f "$KIMG" "$OUT_DIR/"
 echo "$KIMG" > "$OUT_DIR/SOURCE_KERNEL_PATH.txt"
 
+# 裸 Image（换核用）与 lz4 分别定位；KIMG 可能选到 lz4，这里单独兜底裸 Image
+RAW_IMG="$(pick "$OUT_DIR/dist/Image" "$OUT_DIR/common/arch/arm64/boot/Image" \
+  "$WORK/out/dist/Image" "$WORK/out/common/arch/arm64/boot/Image" || true)"
+LZ4_IMG="$(pick "$OUT_DIR/dist/Image.lz4" "$OUT_DIR/common/arch/arm64/boot/Image.lz4" \
+  "$WORK/out/dist/Image.lz4" "$WORK/out/common/arch/arm64/boot/Image.lz4" || true)"
+rel_cp "${RAW_IMG:-}" "Image"
+rel_cp "${LZ4_IMG:-}" "Image.lz4"
+
 # ABI / KMI 自检: 配置改动不应改变 KMI 符号 CRC
 SYM="$(find "${SEARCH_ROOTS[@]}" -name Module.symvers -type f 2>/dev/null | head -1 || true)"
-[ -n "$SYM" ] && cp -f "$SYM" "$OUT_DIR/Module.symvers"
-cp -f "$DEFCONFIG" "$OUT_DIR/gki_defconfig.merged"
-cp -f "$DEFCONFIG.orig" "$OUT_DIR/gki_defconfig.orig"
+rel_cp "$SYM" "Module.symvers"
+VMAP="$(find "${SEARCH_ROOTS[@]}" -name vmlinux.symvers -type f 2>/dev/null | head -1 || true)"
+rel_cp "$VMAP" "vmlinux.symvers"
 
-# 复核用产物：展开 .config、System.map、内置模块清单、内核版本串（上次缺失导致无法静态复核）
-for f in .config System.map modules.builtin modules.builtin.modinfo vmlinux.symvers; do
+# 复核用产物：System.map、内置模块清单、内核版本串
+for f in System.map modules.builtin modules.builtin.modinfo; do
   SRC="$(find "${SEARCH_ROOTS[@]}" -name "$f" -type f 2>/dev/null | head -1 || true)"
-  [ -n "$SRC" ] && cp -f "$SRC" "$OUT_DIR/$f"
+  rel_cp "$SRC" "$f"
 done
 KREL="$(find "${SEARCH_ROOTS[@]}" -path '*/include/config/kernel.release' -type f 2>/dev/null | head -1 || true)"
-[ -n "$KREL" ] && cp -f "$KREL" "$OUT_DIR/kernel.release"
+rel_cp "$KREL" "kernel.release"
+
+# 展开 .config：ACK build.sh 有时不在产物树保留 .config，多路径兜底；取不到不阻断，meta 标注
+CFG="$(pick "$OUT_DIR/common/.config" "$WORK/out/common/.config" "$WORK/common/.config" \
+  "$OUT_DIR/staging/lib/modules/"*/build/.config || true)"
+CONFIG_PRESENT=no
+if [ -n "${CFG:-}" ] && [ -f "$CFG" ]; then
+  cp -f "$CFG" "$OUT_DIR/.config"
+  cp -f "$CFG" "$REL_DIR/.config"
+  CONFIG_PRESENT=yes
+else
+  echo "!!! 未在产物树找到展开 .config（复核配置以 gki_defconfig.merged 为准）"
+fi
+
+# 合并后的 defconfig 与原始 defconfig
+rel_cp "$DEFCONFIG" "gki_defconfig.merged"
+rel_cp "$DEFCONFIG.orig" "gki_defconfig.orig"
+
 # 记录基线与编译参数，便于回溯
 {
   echo "BASELINE_BRANCH=$BASELINE_BRANCH"
@@ -210,16 +251,19 @@ KREL="$(find "${SEARCH_ROOTS[@]}" -path '*/include/config/kernel.release' -type 
   echo "KSU_REF=$KSU_REF"
   echo "COMMIT=$(git -C common rev-parse HEAD 2>/dev/null)"
   echo "SUBLEVEL=$SUBLEVEL"
+  echo "CONFIG_PRESENT=$CONFIG_PRESENT"
 } > "$OUT_DIR/build.meta.txt"
+cp -f "$OUT_DIR/build.meta.txt" "$REL_DIR/build.meta.txt"
+cp -f "$OUT_DIR/SOURCE_KERNEL_PATH.txt" "$REL_DIR/SOURCE_KERNEL_PATH.txt"
 
-log "完成, 产物在 $OUT_DIR"
-ls -lh "$OUT_DIR"
+log "完成, 产物在 $OUT_DIR（发布子集在 $REL_DIR）"
+ls -lh "$REL_DIR"
 cat <<EOF
 
 下一步:
   1) 拿到这台平板的【原厂 boot.img】(从官方完整 ROM 用 payload-dumper-go 解出,
      或 root 后 dd /dev/block/by-name/boot_a)
-  2) ./make-boot.sh --kernel $OUT_DIR/$(basename "$KIMG") --stock 原厂boot.img --out tb320fc-container-boot.img
+  2) ./make-boot.sh --kernel $REL_DIR/Image --stock 原厂boot.img --out tb320fc-container-boot.img
   3) 先 fastboot boot 试启动, 通过后再 fastboot flash
 
 注意: 若 build.log 出现 KMI/ABI symbol CRC 不一致的报错, 说明某些 CONFIG 改了结构体布局,
