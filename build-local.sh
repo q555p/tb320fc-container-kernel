@@ -70,8 +70,17 @@ log "对齐基线分支 $BASELINE_BRANCH (期望 SUBLEVEL=$EXPECT_SUBLEVEL)"
 # repo 同步出的子项目远程名不一定叫 origin（ACK manifest 里常为 aosp），动态取第一个远程。
 REMOTE="$(git -C common remote | head -1)"
 [ -n "$REMOTE" ] || REMOTE=origin
-log "common 远程: $REMOTE"
-git -C common fetch "$REMOTE" "$BASELINE_BRANCH" --depth=1 || die "fetch 基线分支 $BASELINE_BRANCH 失败（远程 $REMOTE）"
+log "common 默认远程: $REMOTE"
+# googlesource 上部分月度 release ref 不可见，额外挂 GitHub mirror 作为基线来源（runner 可达 github）。
+git -C common remote set-url mirror https://github.com/aosp-mirror/kernel_common.git 2>/dev/null \
+  || git -C common remote add mirror https://github.com/aosp-mirror/kernel_common.git 2>/dev/null \
+  || true
+if git -C common fetch mirror "$BASELINE_BRANCH" --depth=1; then
+  log "已从 mirror 取到 $BASELINE_BRANCH"
+else
+  log "mirror 未取到，回退 $REMOTE"
+  git -C common fetch "$REMOTE" "$BASELINE_BRANCH" --depth=1 || die "fetch 基线分支 $BASELINE_BRANCH 失败（mirror 与 $REMOTE 均不可用）"
+fi
 git -C common checkout -f FETCH_HEAD || die "checkout 基线分支失败"
 SUBLEVEL=$(awk '/^SUBLEVEL *=/{print $3}' common/Makefile)
 log "当前 common HEAD: $(git -C common rev-parse --short HEAD)"
