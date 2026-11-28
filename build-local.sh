@@ -23,6 +23,12 @@ LTO="${LTO:-thin}"
 INTEGRATE_KSU="${INTEGRATE_KSU:-1}"
 KSU_REPO="${KSU_REPO:-https://github.com/tiann/KernelSU.git}"
 KSU_REF="${KSU_REF:-main}"
+# 基线对齐：固定到与原厂同 SUBLEVEL 的月度分支（5.10.233 / 2025-02 安全补丁）。
+# 不要用滚动分支 HEAD（会飘到 5.10.27x），否则与 vendor_dlkm 原厂模块 vermagic/CRC 不匹配。
+BASELINE_BRANCH="${BASELINE_BRANCH:-android12-5.10-2025-02}"
+EXPECT_SUBLEVEL="${EXPECT_SUBLEVEL:-233}"
+# 配置片段：默认 container.fragment；T0 排查版用 container.fragment.t0（去掉 DEVTMPFS）。
+FRAGMENT="${FRAGMENT:-container.fragment}"
 
 log() { printf '\n\033[1;32m>>> %s\033[0m\n' "$*"; }
 die() { printf '\n\033[1;31m!!! %s\033[0m\n' "$*" >&2; exit 1; }
@@ -57,23 +63,17 @@ repo sync -c --no-tags --no-clone-bundle -j"$(nproc)" --fail-fast
 
 [ -d common ] || die "没有 common/ 目录, manifest 分支可能不对"
 
-# ---- 2. 记录原厂锚点 ----
-# 用户机器: 5.10.233-android12-9-g9d81188ebb2f-ab178
-# 短 hash 来自内核版本串; git fetch 需要完整 40 位 hash 时, 先在 ACK 源码树里
-# 用 `git -C common log --oneline | grep 9d81188` 展开, 再设 ORIGIN_COMMIT=<40位>
-ORIGIN_COMMIT="${ORIGIN_COMMIT:-9d81188ebb2f}"
-if [ -n "$ORIGIN_COMMIT" ]; then
-  log "对齐原厂提交 $ORIGIN_COMMIT"
-  if git -C common fetch origin "$ORIGIN_COMMIT" --depth=1 2>/dev/null; then
-    git -C common checkout -f FETCH_HEAD || echo "警告: checkout 失败, 继续用 manifest 默认 HEAD"
-  else
-    echo "提示: 短 hash $ORIGIN_COMMIT 无法直接 fetch (git 通常要 40 位完整 hash)。"
-    echo "      继续用 manifest 默认 HEAD 编译; KMI 仍是 android12-5.10 gen9, 不影响可用性。"
-    echo "      若要逐字对齐 vermagic, 请展开完整 hash 后重跑。"
-  fi
-fi
+# ---- 2. 对齐原厂基线（月度分支，SUBLEVEL=233） ----
+# 原厂锚点: 5.10.233-android12-9-g9d81188ebb2f-ab178, 补丁 2025-02-05。
+# common 子项目切到月度分支 HEAD；失败即退出，禁止静默退回滚动 HEAD（会飘到 272）。
+log "对齐基线分支 $BASELINE_BRANCH (期望 SUBLEVEL=$EXPECT_SUBLEVEL)"
+git -C common fetch origin "$BASELINE_BRANCH" --depth=1 || die "fetch 基线分支 $BASELINE_BRANCH 失败"
+git -C common checkout -f FETCH_HEAD || die "checkout 基线分支失败"
+SUBLEVEL=$(awk '/^SUBLEVEL *=/{print $3}' common/Makefile)
 log "当前 common HEAD: $(git -C common rev-parse --short HEAD)"
-log "当前 Makefile 版本: $(head -4 common/Makefile | tr '\n' ' ')"
+log "当前 Makefile: $(grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL) *=' common/Makefile | tr '\n' ' ')"
+[ "$SUBLEVEL" = "$EXPECT_SUBLEVEL" ] || \
+  die "基线 SUBLEVEL=$SUBLEVEL 与期望 $EXPECT_SUBLEVEL 不符，停止编译以避免与 vendor 模块不匹配"
 
 # ---- 3. 可选: 集成 KernelSU (保住 root, 否则刷完新内核 root 会丢) ----
 EXTRA_CFG=""
@@ -98,8 +98,8 @@ fi
 # 同时删除同名的 "is not set" / 旧值行, 避免冲突
 DEFCONFIG="common/arch/arm64/configs/gki_defconfig"
 cp -f "$DEFCONFIG" "$DEFCONFIG.orig"
-log "合并 container.fragment -> $DEFCONFIG"
-python3 - "$DEFCONFIG" "$HERE/container.fragment" "$EXTRA_CFG" <<'PY'
+log "合并 $FRAGMENT -> $DEFCONFIG"
+python3 - "$DEFCONFIG" "$HERE/$FRAGMENT" "$EXTRA_CFG" <<'PY'
 import sys, re
 path, frag, extra = sys.argv[1], sys.argv[2], sys.argv[3]
 lines = open(path, encoding='utf-8').read().splitlines()
@@ -180,6 +180,24 @@ SYM="$(find "${SEARCH_ROOTS[@]}" -name Module.symvers -type f 2>/dev/null | head
 [ -n "$SYM" ] && cp -f "$SYM" "$OUT_DIR/Module.symvers"
 cp -f "$DEFCONFIG" "$OUT_DIR/gki_defconfig.merged"
 cp -f "$DEFCONFIG.orig" "$OUT_DIR/gki_defconfig.orig"
+
+# 复核用产物：展开 .config、System.map、内置模块清单、内核版本串（上次缺失导致无法静态复核）
+for f in .config System.map modules.builtin modules.builtin.modinfo vmlinux.symvers; do
+  SRC="$(find "${SEARCH_ROOTS[@]}" -name "$f" -type f 2>/dev/null | head -1 || true)"
+  [ -n "$SRC" ] && cp -f "$SRC" "$OUT_DIR/$f"
+done
+KREL="$(find "${SEARCH_ROOTS[@]}" -path '*/include/config/kernel.release' -type f 2>/dev/null | head -1 || true)"
+[ -n "$KREL" ] && cp -f "$KREL" "$OUT_DIR/kernel.release"
+# 记录基线与编译参数，便于回溯
+{
+  echo "BASELINE_BRANCH=$BASELINE_BRANCH"
+  echo "EXPECT_SUBLEVEL=$EXPECT_SUBLEVEL"
+  echo "LTO=$LTO"
+  echo "INTEGRATE_KSU=$INTEGRATE_KSU"
+  echo "KSU_REF=$KSU_REF"
+  echo "COMMIT=$(git -C common rev-parse HEAD 2>/dev/null)"
+  echo "SUBLEVEL=$SUBLEVEL"
+} > "$OUT_DIR/build.meta.txt"
 
 log "完成, 产物在 $OUT_DIR"
 ls -lh "$OUT_DIR"

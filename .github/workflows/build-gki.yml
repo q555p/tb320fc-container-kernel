@@ -19,6 +19,16 @@ on:
         description: 'ACK manifest 分支'
         required: true
         default: 'common-android12-5.10'
+      baseline_branch:
+        description: 'common 内核基线月度分支（对齐原厂 SUBLEVEL=233）'
+        required: true
+        default: 'android12-5.10-2025-02'
+      fragment:
+        description: '配置片段（container.fragment 或 container.fragment.t0）'
+        required: true
+        default: 'container.fragment'
+        type: choice
+        options: ['container.fragment', 'container.fragment.t0']
 
 jobs:
   build:
@@ -82,6 +92,8 @@ jobs:
           LTO: thin
           INTEGRATE_KSU: ${{ inputs.integrate_ksu }}
           KSU_REF: ${{ inputs.ksu_ref }}
+          BASELINE_BRANCH: ${{ inputs.baseline_branch }}
+          FRAGMENT: ${{ inputs.fragment }}
           WORK: ${{ github.workspace }}/kernel-src
           OUT_DIR: ${{ github.workspace }}/out-tb320fc
         run: |
