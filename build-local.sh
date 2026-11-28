@@ -67,7 +67,11 @@ repo sync -c --no-tags --no-clone-bundle -j"$(nproc)" --fail-fast
 # 原厂锚点: 5.10.233-android12-9-g9d81188ebb2f-ab178, 补丁 2025-02-05。
 # common 子项目切到月度分支 HEAD；失败即退出，禁止静默退回滚动 HEAD（会飘到 272）。
 log "对齐基线分支 $BASELINE_BRANCH (期望 SUBLEVEL=$EXPECT_SUBLEVEL)"
-git -C common fetch origin "$BASELINE_BRANCH" --depth=1 || die "fetch 基线分支 $BASELINE_BRANCH 失败"
+# repo 同步出的子项目远程名不一定叫 origin（ACK manifest 里常为 aosp），动态取第一个远程。
+REMOTE="$(git -C common remote | head -1)"
+[ -n "$REMOTE" ] || REMOTE=origin
+log "common 远程: $REMOTE"
+git -C common fetch "$REMOTE" "$BASELINE_BRANCH" --depth=1 || die "fetch 基线分支 $BASELINE_BRANCH 失败（远程 $REMOTE）"
 git -C common checkout -f FETCH_HEAD || die "checkout 基线分支失败"
 SUBLEVEL=$(awk '/^SUBLEVEL *=/{print $3}' common/Makefile)
 log "当前 common HEAD: $(git -C common rev-parse --short HEAD)"
