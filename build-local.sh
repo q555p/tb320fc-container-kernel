@@ -1,0 +1,160 @@
+#!/usr/bin/env bash
+# TB320FC (LENOVO 拯救者 Y700 2023 / SM8475) B 方案本地构建脚本
+# 基于 AOSP ACK android12-5.10 编译一颗带容器支持、KMI 不变的 GKI 内核
+#
+# 前置: Ubuntu 20.04/22.04 x86_64, >=16G RAM (推荐 24G), >=100G 空余磁盘
+# 用法: ./build-local.sh             # 默认集成 KernelSU
+#       INTEGRATE_KSU=0 ./build-local.sh   # 不集成 root, 刷完自行重新获取 root
+#       LTO=full ./build-local.sh         # 24G+ 内存时贴近原厂(原厂是 Full LTO)
+#       MANIFEST_URL=https://android.googlesource.com/kernel/manifest ./build-local.sh  # 海外网络
+#
+# 已实测的原厂锚点 (来自 TB320FC boot.img 内嵌版本串 / IKCONFIG):
+#   5.10.233-android12-9-g9d81188ebb2f-ab178
+#   clang 12.0.5 (r416183b, Android 7284624), CONFIG_LTO_CLANG_FULL=y
+#   ACK manifest 分支 common-android12-5.10 与之对应
+set -euo pipefail
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+WORK="${WORK:-$HERE/kernel-src}"
+OUT_DIR="${OUT_DIR:-$HERE/out-tb320fc}"
+MANIFEST_URL="${MANIFEST_URL:-https://aosp.tuna.tsinghua.edu.cn/kernel/manifest}"
+MANIFEST_BRANCH="${MANIFEST_BRANCH:-common-android12-5.10}"
+LTO="${LTO:-thin}"
+INTEGRATE_KSU="${INTEGRATE_KSU:-1}"
+KSU_REPO="${KSU_REPO:-https://github.com/tiann/KernelSU.git}"
+KSU_REF="${KSU_REF:-main}"
+
+log() { printf '\n\033[1;32m>>> %s\033[0m\n' "$*"; }
+die() { printf '\n\033[1;31m!!! %s\033[0m\n' "$*" >&2; exit 1; }
+
+command -v git >/dev/null || die "缺 git"
+command -v python3 >/dev/null || die "缺 python3"
+
+# ---- 0. repo 工具 ----
+if ! command -v repo >/dev/null 2>&1; then
+  log "安装 repo 到 $HERE/bin"
+  mkdir -p "$HERE/bin"
+  curl -sSL https://raw.githubusercontent.com/aosp-mirror/tools_repo/main/repo \
+       -o "$HERE/bin/repo" || \
+  curl -sSL https://storage.googleapis.com/git-repo-downloads/repo -o "$HERE/bin/repo"
+  chmod +x "$HERE/bin/repo"
+  export PATH="$HERE/bin:$PATH"
+fi
+# repo 自检用的 git 仓库 (GitHub 镜像, 国内可达)
+export REPO_URL="${REPO_URL:-https://github.com/aosp-mirror/tools_repo.git}"
+
+# ---- 1. 同步 ACK 源码树 ----
+log "repo init: $MANIFEST_URL  branch=$MANIFEST_BRANCH"
+mkdir -p "$WORK"
+cd "$WORK"
+if [ ! -d .repo ]; then
+  repo init -u "$MANIFEST_URL" -b "$MANIFEST_BRANCH" --depth=1
+else
+  echo ".repo 已存在, 跳过 init"
+fi
+log "repo sync (首次约 10~30 分钟, 视网络)"
+repo sync -c --no-tags --no-clone-bundle -j"$(nproc)" --fail-fast
+
+[ -d common ] || die "没有 common/ 目录, manifest 分支可能不对"
+
+# ---- 2. 记录原厂锚点 ----
+# 用户机器: 5.10.233-android12-9-g9d81188ebb2f-ab178
+# 短 hash 来自内核版本串; git fetch 需要完整 40 位 hash 时, 先在 ACK 源码树里
+# 用 `git -C common log --oneline | grep 9d81188` 展开, 再设 ORIGIN_COMMIT=<40位>
+ORIGIN_COMMIT="${ORIGIN_COMMIT:-9d81188ebb2f}"
+if [ -n "$ORIGIN_COMMIT" ]; then
+  log "对齐原厂提交 $ORIGIN_COMMIT"
+  if git -C common fetch origin "$ORIGIN_COMMIT" --depth=1 2>/dev/null; then
+    git -C common checkout -f FETCH_HEAD || echo "警告: checkout 失败, 继续用 manifest 默认 HEAD"
+  else
+    echo "提示: 短 hash $ORIGIN_COMMIT 无法直接 fetch (git 通常要 40 位完整 hash)。"
+    echo "      继续用 manifest 默认 HEAD 编译; KMI 仍是 android12-5.10 gen9, 不影响可用性。"
+    echo "      若要逐字对齐 vermagic, 请展开完整 hash 后重跑。"
+  fi
+fi
+log "当前 common HEAD: $(git -C common rev-parse --short HEAD)"
+log "当前 Makefile 版本: $(head -4 common/Makefile | tr '\n' ' ')"
+
+# ---- 3. 可选: 集成 KernelSU (保住 root, 否则刷完新内核 root 会丢) ----
+EXTRA_CFG=""
+if [ "$INTEGRATE_KSU" = "1" ]; then
+  log "集成 KernelSU ($KSU_REF)"
+  if [ ! -d common/KernelSU ]; then
+    git clone --depth=1 -b "$KSU_REF" "$KSU_REPO" common/KernelSU || \
+      git clone --depth=1 "$KSU_REPO" common/KernelSU
+  fi
+  ( cd common && bash KernelSU/kernel/setup.sh "$KSU_REF" ) || \
+    die "KernelSU setup.sh 失败; 改用 INTEGRATE_KSU=0 或换 KSU_REPO/KSU_REF"
+  # setup.sh 会往 Kconfig/Makefile 挂 drivers/kernelsu
+  EXTRA_CFG="CONFIG_KSU=y
+CONFIG_KPROBES=y
+CONFIG_KPROBE_EVENTS=y
+CONFIG_MODULES=y
+CONFIG_EXT4_FS=y"
+fi
+
+# ---- 4. 合并 fragment 到 gki_defconfig ----
+# 官方路径: 非隐藏配置必须写进 defconfig (写进单独 fragment 不会被 build.sh 读取)
+# 同时删除同名的 "is not set" / 旧值行, 避免冲突
+DEFCONFIG="common/arch/arm64/configs/gki_defconfig"
+cp -f "$DEFCONFIG" "$DEFCONFIG.orig"
+log "合并 container.fragment -> $DEFCONFIG"
+python3 - "$DEFCONFIG" "$HERE/container.fragment" "$EXTRA_CFG" <<'PY'
+import sys, re
+path, frag, extra = sys.argv[1], sys.argv[2], sys.argv[3]
+lines = open(path, encoding='utf-8').read().splitlines()
+adds = []
+for src in (open(frag, encoding='utf-8').read(), extra):
+    for l in src.splitlines():
+        s = l.strip()
+        if not s or s.startswith('#'):
+            continue
+        if re.fullmatch(r'CONFIG_[A-Z0-9_]+=(y|m|n|".*"|\d+)', s):
+            adds.append(s)
+# 跨来源去重, 后出现的覆盖先出现的 (例如 KSU 附加的 CONFIG_MODULES)
+_seen = {}
+for a in adds:
+    _seen[a.split('=')[0]] = a
+adds = list(_seen.values())
+keys = {a.split('=')[0] for a in adds}
+pat = re.compile(r'^\s*(#\s*)?(CONFIG_[A-Z0-9_]+)\s+(is not set|=.*)$')
+out = [l for l in lines if not (pat.match(l) and pat.match(l).group(2) in keys)]
+out += ['', '# ---- TB320FC container support (added by build-local.sh) ----'] + adds + ['']
+open(path, 'w', encoding='utf-8').write('\n'.join(out) + '\n')
+print(f'合并 {len(adds)} 项 CONFIG')
+PY
+
+# ---- 5. 编译 ----
+# LTO=thin 是 16G 内存能跑完的关键; full LTO 在 24G 以下大概率 OOM
+log "开始编译 (LTO=$LTO, 约 20~60 分钟)"
+cd "$WORK"
+BUILD_CONFIG=common/build.config.gki.aarch64 LTO="$LTO" build/build.sh 2>&1 | tee "$HERE/build.log"
+
+# ---- 6. 收集产物 ----
+log "收集内核产物"
+mkdir -p "$OUT_DIR"
+KIMG="$(find "$WORK/out" -type f \( -name Image -o -name Image.gz -o -name Image.lz4 \) \
+        -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -1 | cut -d' ' -f2- || true)"
+[ -n "$KIMG" ] || die "没找到 Image/Image.gz, 检查 build.log 里编译是否真的成功"
+cp -f "$KIMG" "$OUT_DIR/"
+echo "$KIMG" > "$OUT_DIR/SOURCE_KERNEL_PATH.txt"
+
+# ABI / KMI 自检: 配置改动不应改变 KMI 符号 CRC
+SYM="$(find "$WORK/out" -name Module.symvers -type f 2>/dev/null | head -1 || true)"
+[ -n "$SYM" ] && cp -f "$SYM" "$OUT_DIR/Module.symvers"
+cp -f "$DEFCONFIG" "$OUT_DIR/gki_defconfig.merged"
+cp -f "$DEFCONFIG.orig" "$OUT_DIR/gki_defconfig.orig"
+
+log "完成, 产物在 $OUT_DIR"
+ls -lh "$OUT_DIR"
+cat <<EOF
+
+下一步:
+  1) 拿到这台平板的【原厂 boot.img】(从官方完整 ROM 用 payload-dumper-go 解出,
+     或 root 后 dd /dev/block/by-name/boot_a)
+  2) ./make-boot.sh --kernel $OUT_DIR/$(basename "$KIMG") --stock 原厂boot.img --out tb320fc-container-boot.img
+  3) 先 fastboot boot 试启动, 通过后再 fastboot flash
+
+注意: 若 build.log 出现 KMI/ABI symbol CRC 不一致的报错, 说明某些 CONFIG 改了结构体布局,
+      把对应项从 container.fragment 删掉或改成 =m 重试, 不要强行跳过 ABI 检查。
+EOF
