@@ -233,6 +233,8 @@ CONFIG_PRESENT=no
 if [ -n "${CFG:-}" ] && [ -f "$CFG" ]; then
   cp -f "$CFG" "$OUT_DIR/.config"
   cp -f "$CFG" "$REL_DIR/.config"
+  # 另存非点文件名：upload-artifact 默认过滤隐藏文件（点开头），kernel.config 可保证进发布包
+  cp -f "$CFG" "$REL_DIR/kernel.config"
   CONFIG_PRESENT=yes
 else
   echo "!!! 未在产物树找到展开 .config（复核配置以 gki_defconfig.merged 为准）"
