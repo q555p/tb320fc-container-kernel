@@ -140,6 +140,8 @@ log "已生成 defconfig 片段 $GKI_FRAG (check_defconfig 自检关闭)"
 # ---- 5. 编译 ----
 # LTO=thin 是 16G 内存能跑完的关键; full LTO 在 24G 以下大概率 OOM
 log "开始编译 (LTO=$LTO, 约 20~60 分钟)"
+echo "--- 编译前磁盘 ---"; df -h "$WORK" || true
+echo "--- 源码树占用 ---"; du -sh "$WORK" 2>/dev/null || true
 cd "$WORK"
 GKI_DEFCONFIG_FRAGMENT="$GKI_FRAG" \
 BUILD_CONFIG=common/build.config.gki.aarch64 LTO="$LTO" build/build.sh 2>&1 | tee "$HERE/build.log"
