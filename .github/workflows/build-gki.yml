@@ -104,13 +104,15 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: tb320fc-android12-5.10-container-kernel
+          # 只打包脚本整理出的 release/ 子集（裸 Image/符号/清单/配置/meta），
+          # 不含 vmlinux/vmlinux.o/*.o/headers/source 整树，避免单包数 GB。
           path: |
-            out-tb320fc/
+            out-tb320fc/release/
             build.log
           if-no-files-found: error
 
       - name: 提示
         run: |
-          echo "产物只有裸内核 Image/Image.gz, 不是可直接刷的 boot.img。"
+          echo "产物只有裸内核 Image/Image.lz4, 不是可直接刷的 boot.img。"
           echo "下载 artifact 后, 在 PC 上准备【本机原厂 boot.img】, 执行:"
-          echo "  ./make-boot.sh --kernel out-tb320fc/Image --stock 原厂boot.img --out tb320fc-container-boot.img"
+          echo "  ./make-boot.sh --kernel release/Image --stock 原厂boot.img --out tb320fc-container-boot.img"
