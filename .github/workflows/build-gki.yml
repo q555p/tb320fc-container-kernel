@@ -109,6 +109,8 @@ jobs:
           path: |
             out-tb320fc/release/
             build.log
+          # .config 是点开头隐藏文件，默认会被过滤；放行以回收展开配置
+          include-hidden-files: true
           if-no-files-found: error
 
       - name: 提示
