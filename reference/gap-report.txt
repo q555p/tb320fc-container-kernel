@@ -1,0 +1,85 @@
+TB320FC 原厂内核 CONFIG 缺口报告
+内核: 5.10.233-android12-9-g9d81188ebb2f-ab178
+来源: boot.img 内嵌 IKCONFIG (ikconfig.orig.txt)
+对比: container.fragment
+
+图例: OK=已满足  NOTSET=原厂明确未开启  ABSENT=该版本无此符号(已处理)
+
+  CONFIG_NAMESPACES                  y  OK
+  CONFIG_PID_NS                      y  NOTSET
+  CONFIG_UTS_NS                      y  OK
+  CONFIG_NET_NS                      y  OK
+  CONFIG_USER_NS                     y  NOTSET
+  CONFIG_SECCOMP                     y  OK
+  CONFIG_SECCOMP_FILTER              y  OK
+  CONFIG_CGROUPS                     y  OK
+  CONFIG_MEMCG                       y  OK
+  CONFIG_BLK_CGROUP                  y  OK
+  CONFIG_CGROUP_SCHED                y  OK
+  CONFIG_CGROUP_PIDS                 y  NOTSET
+  CONFIG_CGROUP_FREEZER              y  OK
+  CONFIG_CGROUP_DEVICE               y  NOTSET
+  CONFIG_CGROUP_CPUACCT              y  OK
+  CONFIG_CPUSETS                     y  OK
+  CONFIG_VETH                        y  OK
+  CONFIG_BRIDGE                      y  OK
+  CONFIG_BRIDGE_NETFILTER            y  NOTSET
+  CONFIG_NETFILTER                   y  OK
+  CONFIG_NETFILTER_ADVANCED          y  OK
+  CONFIG_NETFILTER_XT_MATCH_COMMENT  y  OK
+  CONFIG_IP_NF_IPTABLES              y  OK
+  CONFIG_IP_NF_FILTER                y  OK
+  CONFIG_IP_NF_NAT                   y  OK
+  CONFIG_IP_NF_TARGET_MASQUERADE     y  OK
+  CONFIG_NF_CONNTRACK                y  OK
+  CONFIG_TUN                         y  OK
+  CONFIG_OVERLAY_FS                  y  OK
+  CONFIG_FUSE_FS                     y  OK
+  CONFIG_BPF_SYSCALL                 y  OK
+  CONFIG_BPF_JIT                     y  OK
+  CONFIG_CUSE                        y  NOTSET
+  CONFIG_EXT4_FS                     y  OK
+  CONFIG_EXT4_FS_POSIX_ACL           y  OK
+  CONFIG_EXT4_FS_SECURITY            y  OK
+  CONFIG_BLK_DEV_LOOP                y  OK
+  CONFIG_DEVTMPFS                    y  NOTSET
+  CONFIG_TMPFS                       y  OK
+  CONFIG_TMPFS_POSIX_ACL             y  NOTSET
+  CONFIG_UNIX98_PTYS                 y  OK
+  CONFIG_MODULES                     y  OK
+  CONFIG_MODULE_UNLOAD               y  OK
+  CONFIG_KPROBES                     y  OK
+  CONFIG_KPROBE_EVENTS               y  OK
+  CONFIG_UPROBES                     y  OK
+  CONFIG_UPROBE_EVENTS               y  OK
+  CONFIG_BPF_EVENTS                  y  OK
+  CONFIG_FTRACE                      y  OK
+  CONFIG_WIREGUARD                   y  OK
+  CONFIG_TCP_CONG_ADVANCED           y  NOTSET
+  CONFIG_TCP_CONG_BBR                y  ABSENT
+  CONFIG_CIFS                        y  NOTSET
+
+合计 53 项, 已满足 42 项, 表内 NOTSET 10 项;
+v3 另补 IPC_NS 依赖链 SYSVIPC/POSIX_MQUEUE/IPC_NS 3 项（原厂被隐藏, 不在上表）
+
+真正需要开启的关键项:
+  - CONFIG_PID_NS
+  - CONFIG_USER_NS
+  - CONFIG_SYSVIPC
+  - CONFIG_POSIX_MQUEUE
+  - CONFIG_IPC_NS
+  - CONFIG_CGROUP_PIDS
+  - CONFIG_CGROUP_DEVICE
+  - CONFIG_BRIDGE_NETFILTER
+  - CONFIG_CUSE
+  - CONFIG_DEVTMPFS
+  - CONFIG_TMPFS_POSIX_ACL
+  - CONFIG_TCP_CONG_ADVANCED
+  - CONFIG_CIFS
+
+注 (v3 勘误): MNT_NS 无独立 CONFIG 符号, 随 NAMESPACES 内置;
+    IPC_NS 在 5.10 有独立符号, 依赖 NAMESPACES && (SYSVIPC || POSIX_MQUEUE),
+    原厂 SYSVIPC=n、POSIX_MQUEUE=n 故隐藏; v3 已补 CONFIG_SYSVIPC=y、
+    CONFIG_POSIX_MQUEUE=y、CONFIG_IPC_NS=y。
+    CONFIG_TCP_CONG_ADVANCED 必须先开, 否则 CONFIG_TCP_CONG_BBR 不会出现。
+    CONFIG_DEBUG_INFO_BTF 需要 pahole, 有意不开。
