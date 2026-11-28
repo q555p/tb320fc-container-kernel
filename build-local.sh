@@ -124,10 +124,24 @@ open(path, 'w', encoding='utf-8').write('\n'.join(out) + '\n')
 print(f'合并 {len(adds)} 项 CONFIG')
 PY
 
+# ---- 4b. 生成 GKI defconfig 片段, 关闭基线 savedefconfig 自检 ----
+# 原因: 上面把容器 fragment 合进了 gki_defconfig; 而 build.config.gki 里
+#   POST_DEFCONFIG_CMDS="check_defconfig", 会用 `make savedefconfig` 重新精简后
+#   与 gki_defconfig 做 diff, 冗余显式行会触发 "savedefconfig does not match" 误报。
+#   自编译测试内核关闭该自检。5.10 build.config.gki.aarch64 支持用环境变量
+#   GKI_DEFCONFIG_FRAGMENT 传入一个额外 build.config 片段, 在末尾 source 进来覆盖变量。
+GKI_FRAG="$WORK/build.config.tb320fc-fragment"
+cat > "$GKI_FRAG" <<'FRAG'
+# 关闭 GKI 基线 defconfig 一致性自检（容器配置改写了 gki_defconfig）
+POST_DEFCONFIG_CMDS="true"
+FRAG
+log "已生成 defconfig 片段 $GKI_FRAG (check_defconfig 自检关闭)"
+
 # ---- 5. 编译 ----
 # LTO=thin 是 16G 内存能跑完的关键; full LTO 在 24G 以下大概率 OOM
 log "开始编译 (LTO=$LTO, 约 20~60 分钟)"
 cd "$WORK"
+GKI_DEFCONFIG_FRAGMENT="$GKI_FRAG" \
 BUILD_CONFIG=common/build.config.gki.aarch64 LTO="$LTO" build/build.sh 2>&1 | tee "$HERE/build.log"
 
 # ---- 6. 收集产物 ----
