@@ -78,6 +78,12 @@ CONFIG_FTRACE=y
 CONFIG_WIREGUARD=y
 CONFIG_TCP_CONG_ADVANCED=y
 CONFIG_TCP_CONG_BBR=y
+# ADVANCED 打开后, bic/westwood/htcp 在 Kconfig 里 default m 会被编成 .ko,
+# 但不在 GKI 基线模块白名单 gki_aarch64_modules 内, 会触发 "modules list out of date"。
+# 显式关掉这三个, 只保留 BBR; 其余算法默认 n, 不会编成模块。
+CONFIG_TCP_CONG_BIC=n
+CONFIG_TCP_CONG_WESTWOOD=n
+CONFIG_TCP_CONG_HTCP=n
 CONFIG_CIFS=y
 
 # ---- KernelSU 集成时由 build-local.sh 追加 ----
