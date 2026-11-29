@@ -13,8 +13,8 @@
 #   乙 = 同树重编 vmlinux + 全部板级/vendor ko, 产物整套替换 vendor_dlkm,
 #       不再依赖本机 233 基线的 ko; CRC 自洽即可, 不跨树对齐 KMI。
 #
-# !!! 草案 v0.1 (2026-11-29): 结构与参数已按 BoardConfigCommon.mk 落定,
-#     run#1 卡在 clone kernel 仓 checkout 阶段; 本版加磁盘/inode 诊断 + .git 瘦身。
+# !!! 草案 v0.2 (2026-11-29): 两轮 CI 后实测: 空间/inode 充足, 失败为 git 偶发断连;
+#     clone 已加重退避重试 + DT/device 软容错。标 [TODO] 的点需首次编译时逐项验证/修正。
 # =============================================================================
 set -euo pipefail
 
@@ -62,21 +62,35 @@ diag_disk() {
 }
 
 # ---- 1. 拉取四仓 (depth=1, 分支 lineage-24.0) ----
-# 注意: kernel 仓 .git 压缩后约 2GB, runner 系统盘紧张; clone 记录 HEAD 后立即删 .git 瘦身,
-#       编译只需工作树源码, 不依赖版本库。
+# 实测 runner 根盘 73G/可用 32G, 空间与 inode 均充足; 首轮/次轮失败均为 git 协议偶发断连
+# (checkout 到一定比例被重置), 非磁盘问题。对策: 每仓重试 3 次退避; clone 记录 HEAD 后删 .git。
+# hard=1: kernel/modules 为编译硬依赖, 三次仍败则 die; hard=0: devicetrees/device 当前阶段不参与
+#         vmlinux/ko 编译 (dts 挂载、modules.load 复制为后置用途), 失败降级 warning 跳过。
 KERNEL_COMMIT="unknown"
-clone() { # <repo> <dir>
-  local repo="$1" dir="$2"
-  if [ -d "$dir/.git" ]; then
-    log "已存在 $dir, 拉取最新 $BRANCH"
-    git -C "$dir" fetch origin "$BRANCH" --depth=1 || { diag_disk "fetch failed"; die "fetch 失败 $dir"; }
-    git -C "$dir" checkout -f FETCH_HEAD || { diag_disk "checkout failed"; die "checkout 失败 $dir"; }
-  else
-    log "clone $repo ($BRANCH)"
-    git clone --depth=1 --single-branch -b "$BRANCH" "$repo" "$dir" \
-      || { diag_disk "clone failed $dir"; die "clone 失败 $repo ($dir)"; }
+clone_one() { # <repo> <dir> <hard:1|0>
+  local repo="$1" dir="$2" hard="$3" attempt=0 ok=0 head
+  while [ "$attempt" -lt 3 ]; do
+    attempt=$((attempt+1))
+    log "clone $repo ($BRANCH) [try $attempt/3]"
+    if [ -d "$dir/.git" ]; then
+      if git -C "$dir" fetch origin "$BRANCH" --depth=1 \
+         && git -C "$dir" checkout -f FETCH_HEAD; then
+        ok=1; break
+      fi
+    else
+      rm -rf "$dir"
+      if git clone --depth=1 --single-branch -b "$BRANCH" "$repo" "$dir"; then
+        ok=1; break
+      fi
+    fi
+    echo "::warning::$repo 第 $attempt 次 clone 失败, 退避 $((attempt*5))s 后重试"
+    diag_disk "clone failed $dir"
+    sleep $((attempt*5))
+  done
+  if [ "$ok" != "1" ]; then
+    if [ "$hard" = "1" ]; then die "硬依赖仓 clone 三次均失败: $repo ($dir)"; fi
+    echo "::warning::$repo 非硬依赖, 跳过继续 ($dir)"; rm -rf "$dir"; return 1
   fi
-  local head
   head="$(git -C "$dir" rev-parse HEAD 2>/dev/null || echo unknown)"
   rm -rf "$dir/.git"
   echo "  ($dir) HEAD=$head, .git removed; size: $(du -sh "$dir" 2>/dev/null | cut -f1)"
@@ -85,11 +99,11 @@ clone() { # <repo> <dir>
 
 mkdir -p "$WORK"
 diag_disk "before clone"
-clone "$KERNEL_REPO"   "$WORK/kernel"
+clone_one "$KERNEL_REPO"   "$WORK/kernel" 1
 diag_disk "after kernel"
-clone "$MODULES_REPO"  "$WORK/modules"
-clone "$DT_REPO"       "$WORK/devicetrees"
-clone "$DEVICE_REPO"  "$WORK/device"
+clone_one "$MODULES_REPO"  "$WORK/modules" 1
+clone_one "$DT_REPO"       "$WORK/devicetrees" 0
+clone_one "$DEVICE_REPO"  "$WORK/device" 0
 diag_disk "after all clones"
 
 KERNEL_SRC="$WORK/kernel"
