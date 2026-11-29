@@ -13,8 +13,8 @@
 #   乙 = 同树重编 vmlinux + 全部板级/vendor ko, 产物整套替换 vendor_dlkm,
 #       不再依赖本机 233 基线的 ko; CRC 自洽即可, 不跨树对齐 KMI。
 #
-# !!! 草案 v0 (2026-11-29): 结构与参数已按 BoardConfigCommon.mk 落定,
-#     尚未在 CI 实跑。标 [TODO] 的点需首次编译时逐项验证/修正。
+# !!! 草案 v0.1 (2026-11-29): 结构与参数已按 BoardConfigCommon.mk 落定,
+#     run#1 卡在 clone kernel 仓 checkout 阶段; 本版加磁盘/inode 诊断 + .git 瘦身。
 # =============================================================================
 set -euo pipefail
 
@@ -56,30 +56,47 @@ die() { printf '\n\033[1;31m!!! %s\033[0m\n' "$*" >&2; exit 1; }
 command -v git >/dev/null || die "缺 git"
 command -v python3 >/dev/null || die "缺 python3"
 
+diag_disk() {
+  echo "--- disk ($1) ---"; df -h "$WORK" 2>/dev/null || df -h
+  echo "--- inode ($1) ---"; df -i "$WORK" 2>/dev/null || df -i
+}
+
 # ---- 1. 拉取四仓 (depth=1, 分支 lineage-24.0) ----
+# 注意: kernel 仓 .git 压缩后约 2GB, runner 系统盘紧张; clone 记录 HEAD 后立即删 .git 瘦身,
+#       编译只需工作树源码, 不依赖版本库。
+KERNEL_COMMIT="unknown"
 clone() { # <repo> <dir>
   local repo="$1" dir="$2"
   if [ -d "$dir/.git" ]; then
     log "已存在 $dir, 拉取最新 $BRANCH"
-    git -C "$dir" fetch origin "$BRANCH" --depth=1
-    git -C "$dir" checkout -f FETCH_HEAD
+    git -C "$dir" fetch origin "$BRANCH" --depth=1 || { diag_disk "fetch failed"; die "fetch 失败 $dir"; }
+    git -C "$dir" checkout -f FETCH_HEAD || { diag_disk "checkout failed"; die "checkout 失败 $dir"; }
   else
     log "clone $repo ($BRANCH)"
-    git clone --depth=1 -b "$BRANCH" "$repo" "$dir"
+    git clone --depth=1 --single-branch -b "$BRANCH" "$repo" "$dir" \
+      || { diag_disk "clone failed $dir"; die "clone 失败 $repo ($dir)"; }
   fi
+  local head
+  head="$(git -C "$dir" rev-parse HEAD 2>/dev/null || echo unknown)"
+  rm -rf "$dir/.git"
+  echo "  ($dir) HEAD=$head, .git removed; size: $(du -sh "$dir" 2>/dev/null | cut -f1)"
+  [ "$dir" = "$WORK/kernel" ] && KERNEL_COMMIT="$head"
 }
 
 mkdir -p "$WORK"
+diag_disk "before clone"
 clone "$KERNEL_REPO"   "$WORK/kernel"
+diag_disk "after kernel"
 clone "$MODULES_REPO"  "$WORK/modules"
 clone "$DT_REPO"       "$WORK/devicetrees"
 clone "$DEVICE_REPO"  "$WORK/device"
+diag_disk "after all clones"
 
 KERNEL_SRC="$WORK/kernel"
 MOD_ROOT="$WORK/modules"
 
 SUBLEVEL=$(awk '/^SUBLEVEL *=/{print $3}' "$KERNEL_SRC/Makefile")
-log "kernel HEAD: $(git -C "$KERNEL_SRC" rev-parse --short HEAD), SUBLEVEL=$SUBLEVEL"
+log "kernel HEAD: $KERNEL_COMMIT, SUBLEVEL=$SUBLEVEL"
 [ "$SUBLEVEL" = "260" ] || log "::warning::SUBLEVEL=$SUBLEVEL (期望 260), 分支可能漂移, 记录但不阻断"
 
 # ---- 2. [TODO] 工具链 ----
@@ -183,7 +200,7 @@ done
 {
   echo "ROUTE=B"
   echo "BRANCH=$BRANCH"
-  echo "COMMIT=$(git -C "$KERNEL_SRC" rev-parse HEAD)"
+  echo "COMMIT=$KERNEL_COMMIT"
   echo "SUBLEVEL=$SUBLEVEL"
   echo "LTO=$LTO"
   echo "INTEGRATE_KSU=$INTEGRATE_KSU"
