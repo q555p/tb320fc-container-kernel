@@ -1,0 +1,106 @@
+# 路线乙 · GitHub Actions 云编译草案 (未实跑)
+# 与甲路线 build-gki.yml 并存; 首次验证目标: 拉 24.0 四仓, 编出 vmlinux + 全套 ko,
+# 回收 built-modules.list 与本机 380 名单核对, 不产出可刷镜像。
+name: Build TB320FC route-B kernel + vendor modules
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: '社区分支 (kernel/modules/device 同名配套)'
+        required: true
+        default: 'lineage-24.0'
+      integrate_ksu:
+        description: '是否集成 KernelSU (保住 root)'
+        required: true
+        default: '1'
+        type: choice
+        options: ['1', '0']
+      ksu_ref:
+        description: 'KernelSU 分支/tag'
+        required: true
+        default: 'main'
+      lto:
+        description: 'LTO (none 降内存风险; full 贴近原厂)'
+        required: true
+        default: 'none'
+        type: choice
+        options: ['none', 'full', 'thin']
+      fragment:
+        description: '容器配置片段'
+        required: true
+        default: '../container.fragment'
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 释放磁盘空间
+        run: |
+          set -x
+          docker system prune -af --volumes 2>/dev/null || true
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/julia* \
+            /opt/hostedtoolcache/Node /opt/hostedtoolcache/Go /opt/hostedtoolcache/Ruby \
+            /opt/hostedtoolcache/.NET /usr/local/lib/node_modules 2>/dev/null || true
+          sudo rm -rf ~/.cache/pip ~/.cache/ccache /tmp/* 2>/dev/null || true
+          sudo apt-get clean
+          df -h
+
+      - name: 加 swap (兜底)
+        run: |
+          set -x
+          free -h
+          if swapon --show | grep -q .; then free -h; df -h; exit 0; fi
+          sudo swapoff -a 2>/dev/null || true
+          sudo rm -f /swapfile
+          sudo dd if=/dev/zero of=/swapfile bs=1M count=6144 status=none
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile || echo "::warning::swapon 被限制, 继续"
+          free -h; df -h
+
+      - name: 安装依赖
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq git-core gnupg flex bison build-essential \
+            zip curl zlib1g-dev libc6-dev-i386 libncurses5 libssl-dev \
+            libxml2-utils xsltproc unzip python3 bc device-tree-compiler \
+            ccache liblz4-tool zstd libelf-dev bc
+          ccache -M 2G || true
+
+      # [TODO] 工具链: 若 runner clang 版本不足以编 5.10 android12-9 GKI,
+      # 在此步下载 ACK prebuilts/clang/host/linux-x86 (r416183b) 并设 CC/AR/LD/STRIP 指向。
+      - name: 工具链预检
+        run: |
+          clang --version || true
+          ld.lld --version || true
+          python3 --version
+
+      - name: 编译 (路线乙)
+        env:
+          BRANCH: ${{ inputs.branch }}
+          INTEGRATE_KSU: ${{ inputs.integrate_ksu }}
+          KSU_REF: ${{ inputs.ksu_ref }}
+          LTO: ${{ inputs.lto }}
+          FRAGMENT: ${{ inputs.fragment }}
+          WORK: ${{ github.workspace }}/route-b/work
+          OUT_DIR: ${{ github.workspace }}/route-b/out-b
+        run: |
+          chmod +x route-b/build-eth.sh
+          ./route-b/build-eth.sh
+
+      - name: 上传产物 (内核 + ko 清单)
+        uses: actions/upload-artifact@v4
+        with:
+          name: tb320fc-route-b-kernel-modules
+          path: route-b/out-b/release/
+          include-hidden-files: true
+          if-no-files-found: error
+
+      - name: 提示
+        run: |
+          echo "路线乙首版只回收 Image / Module.symvers / ko 清单 / .config, 不是可刷镜像。"
+          echo "先比对 built-modules.list 与本机 380 ko 名单; ko 齐全后再做 vendor_dlkm.img 与 boot/dtbo 配套。"
