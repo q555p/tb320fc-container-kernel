@@ -1,0 +1,205 @@
+#!/usr/bin/env bash
+# =============================================================================
+# 路线乙 (Route B) · TB320FC 整套源码重编 vmlinux + vendor ko
+# -----------------------------------------------------------------------------
+# 目标机: LENOVO TB320FC (Y700 2023, SM8475/waipio, aarch64, 4KiB)
+# 起始树 : lolipuru kernel_lenovo_sm8475  +  kernel_lenovo_sm8475-modules
+#          + kernel_lenovo_sm8475-devicetrees + android_device_lenovo_asphalt
+# 分支   : lineage-24.0 (三仓同名配套, Android15 世代)
+#
+# 与路线甲 (build-local.sh) 的本质区别:
+#   甲 = ACK 裸树重编 vmlinux, 保留本机原厂 vendor_dlkm ko → 静态已证 ABI 不成立
+#       (自编 vmlinux 符号 CRC 与本机 ko 47.4% 不符, ko 被 early 拒载卡死)。
+#   乙 = 同树重编 vmlinux + 全部板级/vendor ko, 产物整套替换 vendor_dlkm,
+#       不再依赖本机 233 基线的 ko; CRC 自洽即可, 不跨树对齐 KMI。
+#
+# !!! 草案 v0 (2026-11-29): 结构与参数已按 BoardConfigCommon.mk 落定,
+#     尚未在 CI 实跑。标 [TODO] 的点需首次编译时逐项验证/修正。
+# =============================================================================
+set -euo pipefail
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+ROOT="$(cd "$HERE/.." && pwd)"
+
+# ---- 可配置变量 (CI workflow 通过 env 覆盖) ----
+WORK="${WORK:-$HERE/work}"
+OUT_DIR="${OUT_DIR:-$HERE/out-b}"
+BRANCH="${BRANCH:-lineage-24.0}"
+
+KERNEL_REPO="${KERNEL_REPO:-https://github.com/lolipuru/kernel_lenovo_sm8475.git}"
+MODULES_REPO="${MODULES_REPO:-https://github.com/lolipuru/kernel_lenovo_sm8475-modules.git}"
+DT_REPO="${DT_REPO:-https://github.com/lolipuru/kernel_lenovo_sm8475-devicetrees.git}"
+DEVICE_REPO="${DEVICE_REPO:-https://github.com/lolipuru/android_device_lenovo_asphalt.git}"
+
+# 容器配置片段复用路线甲 v3 (乙路线 KMI 约束放松, 但容器开关仍需要)
+FRAGMENT="${FRAGMENT:-$ROOT/container.fragment}"
+# 相对路径一律相对脚本所在目录解析, 避免后续 cd 到内核源码树后失效
+case "$FRAGMENT" in /*) ;; *) FRAGMENT="$HERE/$FRAGMENT";; esac
+
+# LTO: 社区 Lineage 口径 KERNEL_LTO=none; 原厂为 FULL。
+# 乙路线整套自洽重编, none/full 均可自洽; 16G runner 先用 none 防 OOM, [TODO] 实测后再议 full。
+LTO="${LTO:-none}"
+INTEGRATE_KSU="${INTEGRATE_KSU:-1}"
+KSU_REPO="${KSU_REPO:-https://github.com/tiann/KernelSU.git}"
+KSU_REF="${KSU_REF:-main}"
+
+ARCH=arm64
+DEFCONFIG_LIST=(
+  "arch/${ARCH}/configs/gki_defconfig"
+  "arch/${ARCH}/configs/vendor/waipio_GKI.config"
+  "arch/${ARCH}/configs/vendor/asphalt_GKI.config"
+)
+
+log() { printf '\n\033[1;32m>>> %s\033[0m\n' "$*"; }
+die() { printf '\n\033[1;31m!!! %s\033[0m\n' "$*" >&2; exit 1; }
+
+command -v git >/dev/null || die "缺 git"
+command -v python3 >/dev/null || die "缺 python3"
+
+# ---- 1. 拉取四仓 (depth=1, 分支 lineage-24.0) ----
+clone() { # <repo> <dir>
+  local repo="$1" dir="$2"
+  if [ -d "$dir/.git" ]; then
+    log "已存在 $dir, 拉取最新 $BRANCH"
+    git -C "$dir" fetch origin "$BRANCH" --depth=1
+    git -C "$dir" checkout -f FETCH_HEAD
+  else
+    log "clone $repo ($BRANCH)"
+    git clone --depth=1 -b "$BRANCH" "$repo" "$dir"
+  fi
+}
+
+mkdir -p "$WORK"
+clone "$KERNEL_REPO"   "$WORK/kernel"
+clone "$MODULES_REPO"  "$WORK/modules"
+clone "$DT_REPO"       "$WORK/devicetrees"
+clone "$DEVICE_REPO"  "$WORK/device"
+
+KERNEL_SRC="$WORK/kernel"
+MOD_ROOT="$WORK/modules"
+
+SUBLEVEL=$(awk '/^SUBLEVEL *=/{print $3}' "$KERNEL_SRC/Makefile")
+log "kernel HEAD: $(git -C "$KERNEL_SRC" rev-parse --short HEAD), SUBLEVEL=$SUBLEVEL"
+[ "$SUBLEVEL" = "260" ] || log "::warning::SUBLEVEL=$SUBLEVEL (期望 260), 分支可能漂移, 记录但不阻断"
+
+# ---- 2. [TODO] 工具链 ----
+# 5.10 android12-9 GKI 原厂用 clang r416183b。runner 自带 clang 版本待实测;
+# 若版本不够, 需下载 ACK prebuilts/clang/host/linux-x86 并把 CC/AR/LD 指过去。
+# 首版先直接用 LLVM=1 调 runner clang, 编译报错再补工具链下载段。
+TOOL_ARGS=(ARCH="$ARCH" LLVM=1 LLVM_IAS=1 O="$OUT_DIR")
+
+# ---- 3. 可选: 集成 KernelSU (保 root) ----
+EXTRA_CFG=""
+if [ "$INTEGRATE_KSU" = "1" ]; then
+  log "集成 KernelSU ($KSU_REF)"
+  if [ ! -d "$KERNEL_SRC/KernelSU" ]; then
+    git clone --depth=1 -b "$KSU_REF" "$KSU_REPO" "$KERNEL_SRC/KernelSU" || \
+      git clone --depth=1 "$KSU_REPO" "$KERNEL_SRC/KernelSU"
+  fi
+  ( cd "$KERNEL_SRC" && bash KernelSU/kernel/setup.sh "$KSU_REF" ) || \
+    die "KernelSU setup.sh 失败; 改用 INTEGRATE_KSU=0"
+  EXTRA_CFG="CONFIG_KSU=y
+CONFIG_MODULES=y
+CONFIG_MODULE_UNLOAD=y"
+fi
+
+# ---- 4. 合并 defconfig: gki_defconfig → waipio → asphalt → container fragment ----
+log "合并 defconfig 链 + container fragment"
+cd "$KERNEL_SRC"
+MERGE_LIST=("${DEFCONFIG_LIST[@]}")
+[ -f "$FRAGMENT" ] && MERGE_LIST+=("$FRAGMENT")
+
+# merge_config.sh 把多份 fragment 叠到输出 .config; 先基于 gki_defconfig 起底。
+KCONFIG_CONFIG="$OUT_DIR/.config" \
+  scripts/kconfig/merge_config.sh -m -O "$OUT_DIR" \
+  "${DEFCONFIG_LIST[0]}" "${MERGE_LIST[@]:1}"
+
+# 追加 KSU 附加项 (若有): 解析 CONFIG_xxx=y → scripts/config -e xxx
+if [ -n "$EXTRA_CFG" ]; then
+  while IFS= read -r line; do
+    case "$line" in CONFIG_*=y) scripts/config --file "$OUT_DIR/.config" -e "${line%=y}";; esac
+  done <<< "$EXTRA_CFG"
+fi
+
+# LTO 选择
+if [ "$LTO" = "full" ]; then
+  scripts/config --file "$OUT_DIR/.config" -e LTO_CLANG_FULL -d LTO_CLANG_THIN
+else
+  scripts/config --file "$OUT_DIR/.config" -d LTO_CLANG_FULL -d LTO_CLANG_THIN
+fi
+
+# olddefconfig 收敛依赖
+make "${TOOL_ARGS[@]}" olddefconfig
+
+# ---- 5. 先编内建 vmlinux / Image / 内置 ko / dtbs, 产出 Module.symvers ----
+log "编译 vmlinux + Image + modules + dtbs (LTO=$LTO)"
+echo "--- 编译前磁盘 ---"; df -h "$WORK" || true
+make "${TOOL_ARGS[@]}" Image modules dtbs
+
+# ---- 6. 编译 external modules (按 ext-modules.list 逐族) ----
+log "编译 external vendor modules"
+while IFS= read -r rel; do
+  case "$rel" in ''|\#*) continue;; esac
+  mod_dir="$MOD_ROOT/$rel"
+  [ -d "$mod_dir" ] || { log "::warning::模块目录缺失: $rel"; continue; }
+  log "  MOD: $rel"
+  make "${TOOL_ARGS[@]}" M="$mod_dir" modules
+done < "$HERE/ext-modules.list"
+
+# ---- 7. 收集产物 ----
+log "收集产物 → $OUT_DIR/release"
+REL="$OUT_DIR/release"
+rm -rf "$REL"; mkdir -p "$REL"
+
+pick() { for p in "$@"; do [ -f "$p" ] && { printf '%s\n' "$p"; return 0; }; done; return 1; }
+
+KIMG="$(find "$OUT_DIR" -type f \( -name Image -o -name Image.gz -o -name Image.lz4 \) \
+        -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -1 | cut -d' ' -f2- || true)"
+[ -n "$KIMG" ] || die "未找到 Image; 见 build.log"
+cp -f "$KIMG" "$REL/Image"
+
+for f in Module.symvers vmlinux.symvers System.map modules.builtin modules.builtin.modinfo; do
+  SRC="$(find "$OUT_DIR" -name "$f" -type f 2>/dev/null | head -1 || true)"
+  [ -n "$SRC" ] && cp -f "$SRC" "$REL/$f"
+done
+
+# 展开 .config
+CFG="$(pick "$OUT_DIR/.config" "$KERNEL_SRC/.config" || true)"
+[ -n "$CFG" ] && { cp -f "$CFG" "$REL/.config"; cp -f "$CFG" "$REL/kernel.config"; }
+
+# 全部编出的 ko (内建 staging + external), 供与本机 380 名单核对
+find "$OUT_DIR" "$MOD_ROOT" -type f -name '*.ko' -printf '%f\n' 2>/dev/null \
+  | sort -u > "$REL/built-modules.list"
+mkdir -p "$REL/ko"
+find "$OUT_DIR" "$MOD_ROOT" -type f -name '*.ko' -exec cp -f {} "$REL/ko/" \; 2>/dev/null || true
+
+# 设备侧模块加载清单 (首次核对 380 用)
+for f in modules.load.vendor_dlkm modules.load.first_stage modules.load.recovery; do
+  SRC="$WORK/device/configs/modules/$f"
+  [ -f "$SRC" ] && cp -f "$SRC" "$REL/$f"
+done
+
+# meta 回溯
+{
+  echo "ROUTE=B"
+  echo "BRANCH=$BRANCH"
+  echo "COMMIT=$(git -C "$KERNEL_SRC" rev-parse HEAD)"
+  echo "SUBLEVEL=$SUBLEVEL"
+  echo "LTO=$LTO"
+  echo "INTEGRATE_KSU=$INTEGRATE_KSU"
+  echo "KSU_REF=$KSU_REF"
+} > "$REL/build.meta.txt"
+
+log "完成, 发布子集: $REL"
+ls -lh "$REL"
+
+cat <<EOF
+
+下一步 (首版验证顺序):
+  1) 比对 release/built-modules.list 与本机 VENDOR_KO_UNION_380.txt, 看缺哪些 ko / 多哪些变体。
+  2) 缺源码族回 4.9 缺口清单复核 (bt_fm_slim/btpower, gsim, nt36523-spi, qcedev,
+     sps_drv, ep_pcie_drv, dwc3-msm, qseecom, mem_buf, gh_*, qcom_dma_heaps, qcom_lpm, walt)。
+  3) ko 齐全后再做 vendor_dlkm.img 打包与 boot/dtbo 配套; 首版只出 ko 清单核对, 不刷写。
+
+刷机纪律: 先临时引导验证; 固化须 boot+vbmeta 配套; 电脑侧留存原厂 boot/vbmeta/完整固件包。
+EOF
