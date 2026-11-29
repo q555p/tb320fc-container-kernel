@@ -13,10 +13,8 @@
 #   乙 = 同树重编 vmlinux + 全部板级/vendor ko, 产物整套替换 vendor_dlkm,
 #       不再依赖本机 233 基线的 ko; CRC 自洽即可, 不跨树对齐 KMI。
 #
-# !!! 草案 v0.4 (2026-11-29): 四轮 CI 定位到确定性脚本 bug —— clone_one 末行
-#     `[ $dir = kernel ] && KERNEL_COMMIT=...` 条件为假时返回 1, 污染函数退出码被
-#     set -e 带崩 (modules 仓 clone 成功后即 exit 1); 已改 if + 显式 return 0,
-#     并扫清其余 `[ ] && cmd` 退出码陷阱。空间/inode 充足, git 偶发断连由重试兜底。
+# !!! 草案 v0.5 (2026-11-29): v0.4 修复退出码后已过 kernel/modules/KSU setup;
+#     卡在 merge_config.sh "output directory out-b does not exist", 已补 mkdir -p OUT_DIR。
 # =============================================================================
 set -euo pipefail
 
@@ -143,6 +141,7 @@ log "合并 defconfig 链 + container fragment"
 cd "$KERNEL_SRC"
 MERGE_LIST=("${DEFCONFIG_LIST[@]}")
 [ -f "$FRAGMENT" ] && MERGE_LIST+=("$FRAGMENT") || true
+mkdir -p "$OUT_DIR"
 
 # merge_config.sh 把多份 fragment 叠到输出 .config; 先基于 gki_defconfig 起底。
 KCONFIG_CONFIG="$OUT_DIR/.config" \
