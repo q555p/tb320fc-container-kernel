@@ -13,8 +13,10 @@
 #   乙 = 同树重编 vmlinux + 全部板级/vendor ko, 产物整套替换 vendor_dlkm,
 #       不再依赖本机 233 基线的 ko; CRC 自洽即可, 不跨树对齐 KMI。
 #
-# !!! 草案 v0.3 (2026-11-29): 三轮 CI 实测: 空间/inode 充足, 失败为 git 偶发断连;
-#     clone 三次退避重试; 修复软依赖 return 1 被 set -e 带崩的 bug (改 return 0 + || true)。
+# !!! 草案 v0.4 (2026-11-29): 四轮 CI 定位到确定性脚本 bug —— clone_one 末行
+#     `[ $dir = kernel ] && KERNEL_COMMIT=...` 条件为假时返回 1, 污染函数退出码被
+#     set -e 带崩 (modules 仓 clone 成功后即 exit 1); 已改 if + 显式 return 0,
+#     并扫清其余 `[ ] && cmd` 退出码陷阱。空间/inode 充足, git 偶发断连由重试兜底。
 # =============================================================================
 set -euo pipefail
 
@@ -95,7 +97,8 @@ clone_one() { # <repo> <dir> <hard:1|0>
   head="$(git -C "$dir" rev-parse HEAD 2>/dev/null || echo unknown)"
   rm -rf "$dir/.git"
   echo "  ($dir) HEAD=$head, .git removed; size: $(du -sh "$dir" 2>/dev/null | cut -f1)"
-  [ "$dir" = "$WORK/kernel" ] && KERNEL_COMMIT="$head"
+  if [ "$dir" = "$WORK/kernel" ]; then KERNEL_COMMIT="$head"; fi
+  return 0
 }
 
 mkdir -p "$WORK"
@@ -139,7 +142,7 @@ fi
 log "合并 defconfig 链 + container fragment"
 cd "$KERNEL_SRC"
 MERGE_LIST=("${DEFCONFIG_LIST[@]}")
-[ -f "$FRAGMENT" ] && MERGE_LIST+=("$FRAGMENT")
+[ -f "$FRAGMENT" ] && MERGE_LIST+=("$FRAGMENT") || true
 
 # merge_config.sh 把多份 fragment 叠到输出 .config; 先基于 gki_defconfig 起底。
 KCONFIG_CONFIG="$OUT_DIR/.config" \
@@ -192,12 +195,12 @@ cp -f "$KIMG" "$REL/Image"
 
 for f in Module.symvers vmlinux.symvers System.map modules.builtin modules.builtin.modinfo; do
   SRC="$(find "$OUT_DIR" -name "$f" -type f 2>/dev/null | head -1 || true)"
-  [ -n "$SRC" ] && cp -f "$SRC" "$REL/$f"
+  [ -n "$SRC" ] && cp -f "$SRC" "$REL/$f" || true
 done
 
 # 展开 .config
 CFG="$(pick "$OUT_DIR/.config" "$KERNEL_SRC/.config" || true)"
-[ -n "$CFG" ] && { cp -f "$CFG" "$REL/.config"; cp -f "$CFG" "$REL/kernel.config"; }
+if [ -n "$CFG" ]; then cp -f "$CFG" "$REL/.config"; cp -f "$CFG" "$REL/kernel.config"; fi
 
 # 全部编出的 ko (内建 staging + external), 供与本机 380 名单核对
 find "$OUT_DIR" "$MOD_ROOT" -type f -name '*.ko' -printf '%f\n' 2>/dev/null \
@@ -208,7 +211,7 @@ find "$OUT_DIR" "$MOD_ROOT" -type f -name '*.ko' -exec cp -f {} "$REL/ko/" \; 2>
 # 设备侧模块加载清单 (首次核对 380 用)
 for f in modules.load.vendor_dlkm modules.load.first_stage modules.load.recovery; do
   SRC="$WORK/device/configs/modules/$f"
-  [ -f "$SRC" ] && cp -f "$SRC" "$REL/$f"
+  [ -f "$SRC" ] && cp -f "$SRC" "$REL/$f" || true
 done
 
 # meta 回溯
