@@ -13,6 +13,14 @@
 #   乙 = 同树重编 vmlinux + 全部板级/vendor ko, 产物整套替换 vendor_dlkm,
 #       不再依赖本机 233 基线的 ko; CRC 自洽即可, 不跨树对齐 KMI。
 #
+# !!! 草案 v0.12 (2026-11-30): #14 内建跑完后首族 mmrm 8 秒 exit1, make 输出被
+#     `>> $EXT_LOG 2>&1` 重定向进未回收文件, 步骤日志拿不到 stderr。改:
+#     ① 回退 v0.11 新增的根软链 $HERE/sm8475-modules —— 它把 make 按 O/$(M) 自建的
+#        实体盲区目录换成指向源码树的软链, staging 路径可能冲突 (#14 候选回归);
+#        盲区仍由收集段整树 find 实体目录覆盖, 不靠软链。
+#     ② make 输出 `2>&1 | tee -a $EXT_LOG`, stderr 同时回显步骤日志; 取 PIPESTATUS[0]。
+#     ③ EXIT trap 把 EXT_LOG/diag 拷进 $HERE/debug-release, workflow 一并上传, 失败也回收。
+#     ④ die 前 tail -50 EXT_LOG 打到 stderr。
 # !!! 草案 v0.11 (2026-11-30): #13 诊断实证 18 族全编译成功、57 external ko 编出, 但落盘在
 #     route-b 根的 sm8475-modules 盲区 (O=out-b 下 $(O)/$(M) 拼接), 收集/diag find 没扫到致
 #     全漏收。修: 根目录补软链; find -L 纳入 $HERE/sm8475-modules; diag 按 rel 全路径过滤。
@@ -38,6 +46,18 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
+
+# 失败也回收诊断: EXIT 前把 external 日志 / diag 拷进 debug-release, workflow 一并上传。
+# 变量可能在 trap 触发时尚未赋值, set -u 下必须做存在性防护。
+DEBUG_DIR="$HERE/debug-release"
+collect_debug() {
+  local rc=$?
+  mkdir -p "$DEBUG_DIR" 2>/dev/null || true
+  [ -n "${EXT_LOG:-}" ] && [ -f "$EXT_LOG" ] && cp -f "$EXT_LOG" "$DEBUG_DIR/" || true
+  [ -n "${DIAG_DIR:-}" ] && [ -d "$DIAG_DIR" ] && cp -rf "$DIAG_DIR" "$DEBUG_DIR/diag" || true
+  echo "::debug::collect_debug rc=$rc -> $DEBUG_DIR"
+}
+trap collect_debug EXIT
 
 # ---- 可配置变量 (CI workflow 通过 env 覆盖) ----
 WORK="${WORK:-$HERE/work}"
@@ -133,9 +153,11 @@ MOD_ROOT="$WORK/modules"
 # (路径形如 $(OUT_DIR)/../sm8475-modules/qcom/.../Module.symvers), 建软链兼容该目录名。
 # v0.11 (#13 实证): O=out-b 语境下 Kbuild 把模块输出按 $(O)/$(M) 拼接, M=../sm8475-modules/<rel>
 # 相对 out-b 解析到 route-b 根的 sm8475-modules; 此前软链只建在 work/ 下, 根目录缺失,
-# external ko 落到收集脚本扫不到的盲区 (18 族全编译成功、57 ko 全漏收)。两处都建软链。
+# external ko 落到收集脚本扫不到的盲区。
+# v0.12: 只保留 $WORK 下软链 (供 -C $(KERNEL_SRC) 的 M 相对路径解析); 根目录 $HERE/sm8475-modules
+# 不再建软链 —— 该处是 make 按 $(O)/$(M) 自建的实体盲区目录, 换成指向源码树的软链会让 staging
+# 路径回指源码树, 疑似 #14 mmrm 早期退出的回归来源。盲区实体目录由收集段整树 find 覆盖。
 ln -sfn "$MOD_ROOT" "$WORK/sm8475-modules"
-ln -sfn "$MOD_ROOT" "$HERE/sm8475-modules"
 
 SUBLEVEL=$(awk '/^SUBLEVEL *=/{print $3}' "$KERNEL_SRC/Makefile")
 log "kernel HEAD: $KERNEL_COMMIT, SUBLEVEL=$SUBLEVEL"
@@ -151,7 +173,7 @@ TOOL_ARGS=(ARCH="$ARCH" LLVM=1 LLVM_IAS=1 O="$OUT_DIR")
 EXTRA_CFG=""
 if [ "$INTEGRATE_KSU" = "1" ]; then
   log "集成 KernelSU ($KSU_REF)"
-  if [ ! -d "$KERNEL_SRC/KernelSU" ]; then
+  if [ ! -d "KERNEL_SRC/KernelSU" ]; then
     git clone --depth=1 -b "$KSU_REF" "$KSU_REPO" "$KERNEL_SRC/KernelSU" || \
       git clone --depth=1 "$KSU_REPO" "$KERNEL_SRC/KernelSU"
   fi
@@ -241,14 +263,16 @@ while IFS= read -r rel; do
   } >> "$EXT_LOG"
 
   set +e
+  # v0.12: tee 同时回显到步骤日志 (#14 报错只进未回收的 EXT_LOG, 页面看不到 stderr);
+  # pipefail 下用 PIPESTATUS[0] 取 make 真实退出码。
   make -C "$mod_dir" \
     KERNEL_SRC="$KERNEL_SRC" \
     M="$mod_rel" \
     O="$OUT_DIR" \
     ARCH="$ARCH" LLVM=1 LLVM_IAS=1 \
     "${EXTRA[@]}" \
-    all >> "$EXT_LOG" 2>&1
-  rc=$?
+    all 2>&1 | tee -a "$EXT_LOG"
+  rc=${PIPESTATUS[0]}
   set -e
   echo "EXIT=$rc" >> "$EXT_LOG"
 
@@ -270,7 +294,11 @@ while IFS= read -r rel; do
   else
     echo "$ko_list" | sed 's/^/    /'
   fi
-  [ "$rc" -eq 0 ] || die "external 模块编译失败: $rel (exit=$rc)"
+  if [ "$rc" -eq 0 ]; then :; else
+    echo "---- 失败族日志尾部 (tail -50) ----" >&2
+    tail -50 "$EXT_LOG" >&2 || true
+    die "external 模块编译失败: $rel (exit=$rc)"
+  fi
 done < "$HERE/ext-modules.list"
 
 # ---- 7. 收集产物 ----
@@ -295,7 +323,7 @@ CFG="$(pick "$OUT_DIR/.config" "$KERNEL_SRC/.config" || true)"
 if [ -n "$CFG" ]; then cp -f "$CFG" "$REL/.config"; cp -f "$CFG" "$REL/kernel.config"; fi
 
 # 全部编出的 ko (内建 staging + external), 供与本机 380 名单核对
-# v0.11: -L 跟随软链并纳入根盲区 $HERE/sm8475-modules, 否则 external ko 漏收 (#13)。
+# v0.12: 盲区 $HERE/sm8475-modules 是 make 按 $(O)/$(M) 自建的实体目录 (非软链), find 整树覆盖。
 find -L "$OUT_DIR" "$MOD_ROOT" "$HERE/sm8475-modules" -type f -name '*.ko' -printf '%f\n' 2>/dev/null \
   | sort -u > "$REL/built-modules.list"
 mkdir -p "$REL/ko"
