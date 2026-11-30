@@ -173,7 +173,7 @@ TOOL_ARGS=(ARCH="$ARCH" LLVM=1 LLVM_IAS=1 O="$OUT_DIR")
 EXTRA_CFG=""
 if [ "$INTEGRATE_KSU" = "1" ]; then
   log "集成 KernelSU ($KSU_REF)"
-  if [ ! -d "KERNEL_SRC/KernelSU" ]; then
+  if [ ! -d "$KERNEL_SRC/KernelSU" ]; then
     git clone --depth=1 -b "$KSU_REF" "$KSU_REPO" "$KERNEL_SRC/KernelSU" || \
       git clone --depth=1 "$KSU_REPO" "$KERNEL_SRC/KernelSU"
   fi
