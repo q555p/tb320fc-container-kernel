@@ -13,6 +13,13 @@
 #   乙 = 同树重编 vmlinux + 全部板级/vendor ko, 产物整套替换 vendor_dlkm,
 #       不再依赖本机 233 基线的 ko; CRC 自洽即可, 不跨树对齐 KMI。
 #
+# !!! 草案 v0.13 (2026-11-30): #15 qca6490 ko 已 LD 成功、三层 Leaving 正常, make 全程零 error
+#     输出, 但脚本在 make 返回后的诊断段静默退出: 无 ko 落点回显、无 die 文案、无 tail 尾部。
+#     根因: 276 行诊断前 `set -e` 恢复, 而 283 行 `find ... | wc -l` 漏 `|| true`, pipefail 下
+#     find 遍历断链/不存在起始目录返回非 0 → 管道非 0 → errexit 直接杀脚本, 退出码被误诊为
+#     external 编译失败。改: ① 族循环内诊断段全程保持 set +e, find/wc/grep/sed 全部 || true 兜底,
+#     非 0 只能由 make 的 rc 决定; ② 每族回显 exit/o/ko 计数到步骤日志; ③ workflow 上传步加
+#     `if: always()`, 编译步 die 后也回收 debug-release (#15 artifact 空即上传步默认 success() 被跳过)。
 # !!! 草案 v0.12 (2026-11-30): #14 内建跑完后首族 mmrm 8 秒 exit1, make 输出被
 #     `>> $EXT_LOG 2>&1` 重定向进未回收文件, 步骤日志拿不到 stderr。改:
 #     ① 回退 v0.11 新增的根软链 $HERE/sm8475-modules —— 它把 make 按 O/$(M) 自建的
@@ -273,33 +280,38 @@ while IFS= read -r rel; do
     "${EXTRA[@]}" \
     all 2>&1 | tee -a "$EXT_LOG"
   rc=${PIPESTATUS[0]}
-  set -e
-  echo "EXIT=$rc" >> "$EXT_LOG"
+  echo "EXIT=$rc" >> "$EXT_LOG" 2>/dev/null || true
 
-  # 诊断: 列出本族源码目录、OUT_DIR staging 与根软链盲区内新产出的 ko 落点, 区分空跑 vs 漏收集。
+  # v0.13 (#15): 诊断段全程保持 set +e。#15 在 qca6490 ko 编出、三层 Leaving 后静默退出, 无 ko
+  # 回显、无 die 文案; 定位为 make 返回后的 find|wc 诊断命令在 pipefail+set -e 下非 0 杀脚本。
+  # find 遇断链/不存在起始目录返回非 0, 必须每条诊断命令 || true 兜底, 退出码只能由 make 的 rc 决定。
   # v0.11: find 加 -L 跟随软链, 纳入 $HERE/sm8475-modules (#13 实证 ko 落在此盲区);
   # 过滤用 rel 全路径片段而非末段名 (.qca6490/.qca6750 末段在 ko 文件名里不存在)。
   ko_list="$(find -L "$mod_dir" "$OUT_DIR" "$HERE/sm8475-modules" -type f -name '*.ko' 2>/dev/null | grep -F "$rel" || true)"
-  o_count="$(find -L "$mod_dir" "$HERE/sm8475-modules" -type f -name '*.o' 2>/dev/null | wc -l)"
+  o_count="$(find -L "$mod_dir" "$HERE/sm8475-modules" -type f -name '*.o' 2>/dev/null | wc -l || true)"
+  ko_count="$(printf '%s\n' "$ko_list" | grep -c . || true)"
   {
     echo "rel=$rel"
     echo "exit=$rc"
     echo "o_count=$o_count"
+    echo "ko_count=$ko_count"
     echo "ko:"
     echo "${ko_list:-  (none)}"
-  } > "$DIAG_DIR/$rel_safe.txt"
+  } > "$DIAG_DIR/$rel_safe.txt" 2>/dev/null || true
 
+  echo "  ::diag:: $rel exit=$rc o=$o_count ko=$ko_count"
   if [ -z "$ko_list" ]; then
-    log "  ::diag:: $rel 未产出任何 .ko (exit=$rc, o=$o_count)"
+    echo "  ::diag:: $rel 未产出任何 .ko"
   else
     echo "$ko_list" | sed 's/^/    /'
   fi
-  if [ "$rc" -eq 0 ]; then :; else
+  if [ "$rc" -ne 0 ]; then
     echo "---- 失败族日志尾部 (tail -50) ----" >&2
     tail -50 "$EXT_LOG" >&2 || true
     die "external 模块编译失败: $rel (exit=$rc)"
   fi
 done < "$HERE/ext-modules.list"
+set -e
 
 # ---- 7. 收集产物 ----
 log "收集产物 → $OUT_DIR/release"
@@ -325,7 +337,7 @@ if [ -n "$CFG" ]; then cp -f "$CFG" "$REL/.config"; cp -f "$CFG" "$REL/kernel.co
 # 全部编出的 ko (内建 staging + external), 供与本机 380 名单核对
 # v0.12: 盲区 $HERE/sm8475-modules 是 make 按 $(O)/$(M) 自建的实体目录 (非软链), find 整树覆盖。
 find -L "$OUT_DIR" "$MOD_ROOT" "$HERE/sm8475-modules" -type f -name '*.ko' -printf '%f\n' 2>/dev/null \
-  | sort -u > "$REL/built-modules.list"
+  | sort -u > "$REL/built-modules.list" || true
 mkdir -p "$REL/ko"
 find -L "$OUT_DIR" "$MOD_ROOT" "$HERE/sm8475-modules" -type f -name '*.ko' -exec cp -f {} "$REL/ko/" \; 2>/dev/null || true
 
