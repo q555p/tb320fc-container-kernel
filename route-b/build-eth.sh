@@ -13,6 +13,11 @@
 #   乙 = 同树重编 vmlinux + 全部板级/vendor ko, 产物整套替换 vendor_dlkm,
 #       不再依赖本机 233 基线的 ko; CRC 自洽即可, 不跨树对齐 KMI。
 #
+# !!! 草案 v0.9 (2026-11-30): external 族参数表补 Android.mk 里定义、顶层 Makefile 未带的
+#     KBUILD_OPTIONS(CONFIG 选择 + MODNAME + BOARD_PLATFORM): display=CONFIG_DRM_MSM=m/msm_drm,
+#     audio=CONFIG_SND_SOC_WAIPIO=m/audio_dlkm, video=CONFIG_MSM_VIDC_V4L2=m/msm_video;
+#     GKI hidden 机制把 vendor CONFIG 排除在内核 .config 外, 须命令行经 KBUILD_OPTIONS 传入。
+#     每族编后打印该族新产出 ko 落点(诊断), 区分"没编出"还是"编了没收集到"。
 # !!! 草案 v0.8 (2026-11-30): external 入口目标 modules 改 all; datarmnet/core 及 ext/*
 #     Makefile 只定义 all, 无 modules: / 无 %: 通配, 传 modules 报 No rule to make target (#9)。
 # !!! 草案 v0.7 (2026-11-30): external M 改传相对 KERNEL_SRC 路径(../sm8475-modules/<rel>),
@@ -183,6 +188,16 @@ make "${TOOL_ARGS[@]}" Image modules dtbs
 
 # ---- 6. 编译 external modules (按 ext-modules.list 逐族) ----
 log "编译 external vendor modules"
+# 族级 KBUILD_OPTIONS 补充: 这些 CONFIG 选择 / MODNAME 写在族 Android.mk 里, 顶层
+# Makefile 未带入命令行; GKI hidden 把 vendor CONFIG 排除在内核 .config 外, 必须在这里
+# 经命令行传上(命令行变量优先于 .config)。值取自各族 Android.mk 的 KBUILD_OPTIONS。
+declare -A EXT_OPTS=(
+  ["qcom/opensource/display-drivers/msm"]="CONFIG_DRM_MSM=m MODNAME=msm_drm BOARD_PLATFORM=waipio"
+  ["qcom/opensource/audio-kernel"]="CONFIG_SND_SOC_WAIPIO=m MODNAME=audio_dlkm BOARD_PLATFORM=waipio"
+  ["qcom/opensource/video-driver"]="CONFIG_MSM_VIDC_V4L2=m MODNAME=msm_video BOARD_PLATFORM=waipio"
+  ["qcom/opensource/camera-kernel"]="MODNAME=camera BOARD_PLATFORM=waipio"
+  ["qcom/opensource/dataipa/drivers/platform/msm"]="CONFIG_GSI=m CONFIG_IPA3=m BOARD_PLATFORM=waipio"
+)
 while IFS= read -r rel; do
   case "$rel" in ''|\#*) continue;; esac
   mod_dir="$MOD_ROOT/$rel"
@@ -206,7 +221,16 @@ while IFS= read -r rel; do
     M="$mod_rel" \
     O="$OUT_DIR" \
     ARCH="$ARCH" LLVM=1 LLVM_IAS=1 \
+    ${EXT_OPTS[$rel]:-} \
     all || die "external 模块编译失败: $rel"
+  # 诊断: 列出本族源码目录与 OUT_DIR staging 内新产出的 ko 落点, 区分空跑 vs 漏收集。
+  diag_ko="$(find "$mod_dir" "$OUT_DIR" -type f -name '*.ko' 2>/dev/null \
+            | grep -F "${rel##*/}" || true)"
+  if [ -z "$diag_ko" ]; then
+    log "  ::diag:: $rel 未产出任何 .ko (空跑: 查 CONFIG 门控 / 头文件路径)"
+  else
+    echo "$diag_ko" | sed 's/^/    /'
+  fi
 done < "$HERE/ext-modules.list"
 
 # ---- 7. 收集产物 ----
