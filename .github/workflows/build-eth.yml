@@ -94,6 +94,7 @@ jobs:
           ./route-b/build-eth.sh
 
       - name: 上传产物 (内核 + ko 清单)
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: tb320fc-route-b-kernel-modules
