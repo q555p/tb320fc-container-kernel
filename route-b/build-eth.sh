@@ -13,6 +13,8 @@
 #   乙 = 同树重编 vmlinux + 全部板级/vendor ko, 产物整套替换 vendor_dlkm,
 #       不再依赖本机 233 基线的 ko; CRC 自洽即可, 不跨树对齐 KMI。
 #
+# !!! 草案 v0.7 (2026-11-30): external M 改传相对 KERNEL_SRC 路径(../sm8475-modules/<rel>),
+#     修 v0.6 用绝对 M 致 $(KERNEL_SRC)/$(M) 拼成 kernel//home/... 双斜杠两段路径 (#8 mmrm)。
 # !!! 草案 v0.6 (2026-11-30): external 段改为走各模块顶层 Makefile 入口(传 KERNEL_SRC/M/O/
 #     ARCH/LLVM), 修复 _ROOT 变量为空致 Kbuild include /config/*.conf 失败 (#7 mmrm);
 #     建 sm8475-modules 软链兼容 display KBUILD_EXTRA_SYMBOLS 目录名假设。
@@ -189,11 +191,14 @@ while IFS= read -r rel; do
   # 若直编内核树 `make M=$mod_dir modules`, 这些 _ROOT 变量为空, 模块 Kbuild 里
   # `include $(XXX_ROOT)/config/*.conf` 会落到 /config/*.conf 报 "No rule to make target"
   # (run #7 mmrm-driver: /config/waipiommrm.conf 失败根因)。
-  # 命令行显式传 KERNEL_SRC/M/O/ARCH/LLVM, 子 make 经 MAKEFLAGS 继承; M 用绝对路径,
-  # wlan 两变体靠 M 末段(.qca6490/.qca6750)区分芯片, 不可解析成真实目录。
+  # M 必须传相对 KERNEL_SRC 的相对路径: 各族 Makefile 用 `XXX_ROOT=$(KERNEL_SRC)/$(M)` 字符串
+  # 拼接, M 若传绝对路径会拼成 `kernel//home/...` 双斜杠两段路径 (run #8 v0.6 新报错)。
+  # modules 与 kernel 平级, 经已建的 sm8475-modules 软链引用: ../sm8475-modules/<rel>。
+  # wlan 两变体靠 M 末段(.qca6490/.qca6750)区分芯片, 相对路径末段名保留不变。
+  mod_rel="../sm8475-modules/$rel"
   make -C "$mod_dir" \
     KERNEL_SRC="$KERNEL_SRC" \
-    M="$mod_dir" \
+    M="$mod_rel" \
     O="$OUT_DIR" \
     ARCH="$ARCH" LLVM=1 LLVM_IAS=1 \
     modules || die "external 模块编译失败: $rel"
