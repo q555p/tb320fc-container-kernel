@@ -13,6 +13,9 @@
 #   乙 = 同树重编 vmlinux + 全部板级/vendor ko, 产物整套替换 vendor_dlkm,
 #       不再依赖本机 233 基线的 ko; CRC 自洽即可, 不跨树对齐 KMI。
 #
+# !!! 草案 v0.10 (2026-11-30): 诊断落盘进 artifact —— 每族记录 make 命令行/退出码/stdout+stderr 到
+#     external-build.log, ko/.o 计数与落点写 diag/<rel>.txt; 收集段拷进 release, 绕开 Actions
+#     虚拟日志不可读。v0.9 补参后 #12 产物与 #10 逐字节一致(external 全空), 先取可观察证据再定位。
 # !!! 草案 v0.9 (2026-11-30): external 族参数表补 Android.mk 里定义、顶层 Makefile 未带的
 #     KBUILD_OPTIONS(CONFIG 选择 + MODNAME + BOARD_PLATFORM): display=CONFIG_DRM_MSM=m/msm_drm,
 #     audio=CONFIG_SND_SOC_WAIPIO=m/audio_dlkm, video=CONFIG_MSM_VIDC_V4L2=m/msm_video;
@@ -188,6 +191,10 @@ make "${TOOL_ARGS[@]}" Image modules dtbs
 
 # ---- 6. 编译 external modules (按 ext-modules.list 逐族) ----
 log "编译 external vendor modules"
+DIAG_DIR="$WORK/diag"
+mkdir -p "$DIAG_DIR"
+EXT_LOG="$WORK/external-build.log"
+: > "$EXT_LOG"
 # 族级 KBUILD_OPTIONS 补充: 这些 CONFIG 选择 / MODNAME 写在族 Android.mk 里, 顶层
 # Makefile 未带入命令行; GKI hidden 把 vendor CONFIG 排除在内核 .config 外, 必须在这里
 # 经命令行传上(命令行变量优先于 .config)。值取自各族 Android.mk 的 KBUILD_OPTIONS。
@@ -201,7 +208,7 @@ declare -A EXT_OPTS=(
 while IFS= read -r rel; do
   case "$rel" in ''|\#*) continue;; esac
   mod_dir="$MOD_ROOT/$rel"
-  [ -d "$mod_dir" ] || { log "::warning::模块目录缺失: $rel"; continue; }
+  [ -d "$mod_dir" ] || { log "::warning::模块目录缺失: $rel"; echo "MISSING DIR: $rel" >> "$EXT_LOG"; continue; }
   log "  MOD: $rel"
   # 必须走模块顶层 Makefile 入口: 它定义 XXX_ROOT=$(KERNEL_SRC)/$(M) 与 KBUILD_OPTIONS
   # (MODNAME / WLAN_PROFILE / DYNAMIC_SINGLE_CHIP / KBUILD_EXTRA_SYMBOLS 等), 再递归进内核树。
@@ -213,24 +220,48 @@ while IFS= read -r rel; do
   # modules 与 kernel 平级, 经已建的 sm8475-modules 软链引用: ../sm8475-modules/<rel>。
   # wlan 两变体靠 M 末段(.qca6490/.qca6750)区分芯片, 相对路径末段名保留不变。
   mod_rel="../sm8475-modules/$rel"
+  rel_safe="${rel//\//__}"
+  read -ra EXTRA <<< "${EXT_OPTS[$rel]:-}"
   # 目标用 all: 各族 Makefile 都定义 all 并递归进内核树编 modules; datarmnet/core、
   # datarmnet-ext/* 只定义 all/modules_install/clean, 没有 modules: 也无 %: 通配,
   # 传 modules 会报 "No rule to make target 'modules'" (#9 datarmnet/core)。
+  {
+    echo "================================================================"
+    echo "REL=$rel"
+    echo "MOD_DIR=$mod_dir"
+    echo "M=$mod_rel"
+    echo "CMD=make -C $mod_dir KERNEL_SRC=$KERNEL_SRC M=$mod_rel O=$OUT_DIR ARCH=$ARCH LLVM=1 LLVM_IAS=1 ${EXTRA[*]} all"
+  } >> "$EXT_LOG"
+
+  set +e
   make -C "$mod_dir" \
     KERNEL_SRC="$KERNEL_SRC" \
     M="$mod_rel" \
     O="$OUT_DIR" \
     ARCH="$ARCH" LLVM=1 LLVM_IAS=1 \
-    ${EXT_OPTS[$rel]:-} \
-    all || die "external 模块编译失败: $rel"
+    "${EXTRA[@]}" \
+    all >> "$EXT_LOG" 2>&1
+  rc=$?
+  set -e
+  echo "EXIT=$rc" >> "$EXT_LOG"
+
   # 诊断: 列出本族源码目录与 OUT_DIR staging 内新产出的 ko 落点, 区分空跑 vs 漏收集。
-  diag_ko="$(find "$mod_dir" "$OUT_DIR" -type f -name '*.ko' 2>/dev/null \
-            | grep -F "${rel##*/}" || true)"
-  if [ -z "$diag_ko" ]; then
-    log "  ::diag:: $rel 未产出任何 .ko (空跑: 查 CONFIG 门控 / 头文件路径)"
+  ko_list="$(find "$mod_dir" "$OUT_DIR" -type f -name '*.ko' 2>/dev/null | grep -F "${rel##*/}" || true)"
+  o_count="$(find "$mod_dir" -type f -name '*.o' 2>/dev/null | wc -l)"
+  {
+    echo "rel=$rel"
+    echo "exit=$rc"
+    echo "o_count=$o_count"
+    echo "ko:"
+    echo "${ko_list:-  (none)}"
+  } > "$DIAG_DIR/$rel_safe.txt"
+
+  if [ -z "$ko_list" ]; then
+    log "  ::diag:: $rel 未产出任何 .ko (exit=$rc, o=$o_count)"
   else
-    echo "$diag_ko" | sed 's/^/    /'
+    echo "$ko_list" | sed 's/^/    /'
   fi
+  [ "$rc" -eq 0 ] || die "external 模块编译失败: $rel (exit=$rc)"
 done < "$HERE/ext-modules.list"
 
 # ---- 7. 收集产物 ----
@@ -265,6 +296,10 @@ for f in modules.load.vendor_dlkm modules.load.first_stage modules.load.recovery
   SRC="$WORK/device/configs/modules/$f"
   [ -f "$SRC" ] && cp -f "$SRC" "$REL/$f" || true
 done
+
+# external 段诊断: 整段编译日志 + 每族 ko/o 落点(绕开 Actions 虚拟日志不可读)
+[ -f "$EXT_LOG" ] && cp -f "$EXT_LOG" "$REL/external-build.log" || true
+[ -d "$DIAG_DIR" ] && cp -rf "$DIAG_DIR" "$REL/diag" || true
 
 # meta 回溯
 {
