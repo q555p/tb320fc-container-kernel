@@ -13,6 +13,9 @@
 #   乙 = 同树重编 vmlinux + 全部板级/vendor ko, 产物整套替换 vendor_dlkm,
 #       不再依赖本机 233 基线的 ko; CRC 自洽即可, 不跨树对齐 KMI。
 #
+# !!! 草案 v0.11 (2026-11-30): #13 诊断实证 18 族全编译成功、57 external ko 编出, 但落盘在
+#     route-b 根的 sm8475-modules 盲区 (O=out-b 下 $(O)/$(M) 拼接), 收集/diag find 没扫到致
+#     全漏收。修: 根目录补软链; find -L 纳入 $HERE/sm8475-modules; diag 按 rel 全路径过滤。
 # !!! 草案 v0.10 (2026-11-30): 诊断落盘进 artifact —— 每族记录 make 命令行/退出码/stdout+stderr 到
 #     external-build.log, ko/.o 计数与落点写 diag/<rel>.txt; 收集段拷进 release, 绕开 Actions
 #     虚拟日志不可读。v0.9 补参后 #12 产物与 #10 逐字节一致(external 全空), 先取可观察证据再定位。
@@ -120,7 +123,7 @@ clone_one "$KERNEL_REPO"   "$WORK/kernel" 1
 diag_disk "after kernel"
 clone_one "$MODULES_REPO"  "$WORK/modules" 1
 clone_one "$DT_REPO"       "$WORK/devicetrees" 0 || true
-clone_one "$DEVICE_REPO"  "$WORK/device" 0 || true
+clone_one "$DEVICE_REPO"   "$WORK/device" 0 || true
 diag_disk "after all clones"
 
 KERNEL_SRC="$WORK/kernel"
@@ -128,7 +131,11 @@ MOD_ROOT="$WORK/modules"
 
 # display 等族的 KBUILD_EXTRA_SYMBOLS 假定 modules 仓目录名为 sm8475-modules
 # (路径形如 $(OUT_DIR)/../sm8475-modules/qcom/.../Module.symvers), 建软链兼容该目录名。
+# v0.11 (#13 实证): O=out-b 语境下 Kbuild 把模块输出按 $(O)/$(M) 拼接, M=../sm8475-modules/<rel>
+# 相对 out-b 解析到 route-b 根的 sm8475-modules; 此前软链只建在 work/ 下, 根目录缺失,
+# external ko 落到收集脚本扫不到的盲区 (18 族全编译成功、57 ko 全漏收)。两处都建软链。
 ln -sfn "$MOD_ROOT" "$WORK/sm8475-modules"
+ln -sfn "$MOD_ROOT" "$HERE/sm8475-modules"
 
 SUBLEVEL=$(awk '/^SUBLEVEL *=/{print $3}' "$KERNEL_SRC/Makefile")
 log "kernel HEAD: $KERNEL_COMMIT, SUBLEVEL=$SUBLEVEL"
@@ -245,9 +252,11 @@ while IFS= read -r rel; do
   set -e
   echo "EXIT=$rc" >> "$EXT_LOG"
 
-  # 诊断: 列出本族源码目录与 OUT_DIR staging 内新产出的 ko 落点, 区分空跑 vs 漏收集。
-  ko_list="$(find "$mod_dir" "$OUT_DIR" -type f -name '*.ko' 2>/dev/null | grep -F "${rel##*/}" || true)"
-  o_count="$(find "$mod_dir" -type f -name '*.o' 2>/dev/null | wc -l)"
+  # 诊断: 列出本族源码目录、OUT_DIR staging 与根软链盲区内新产出的 ko 落点, 区分空跑 vs 漏收集。
+  # v0.11: find 加 -L 跟随软链, 纳入 $HERE/sm8475-modules (#13 实证 ko 落在此盲区);
+  # 过滤用 rel 全路径片段而非末段名 (.qca6490/.qca6750 末段在 ko 文件名里不存在)。
+  ko_list="$(find -L "$mod_dir" "$OUT_DIR" "$HERE/sm8475-modules" -type f -name '*.ko' 2>/dev/null | grep -F "$rel" || true)"
+  o_count="$(find -L "$mod_dir" "$HERE/sm8475-modules" -type f -name '*.o' 2>/dev/null | wc -l)"
   {
     echo "rel=$rel"
     echo "exit=$rc"
@@ -286,10 +295,11 @@ CFG="$(pick "$OUT_DIR/.config" "$KERNEL_SRC/.config" || true)"
 if [ -n "$CFG" ]; then cp -f "$CFG" "$REL/.config"; cp -f "$CFG" "$REL/kernel.config"; fi
 
 # 全部编出的 ko (内建 staging + external), 供与本机 380 名单核对
-find "$OUT_DIR" "$MOD_ROOT" -type f -name '*.ko' -printf '%f\n' 2>/dev/null \
+# v0.11: -L 跟随软链并纳入根盲区 $HERE/sm8475-modules, 否则 external ko 漏收 (#13)。
+find -L "$OUT_DIR" "$MOD_ROOT" "$HERE/sm8475-modules" -type f -name '*.ko' -printf '%f\n' 2>/dev/null \
   | sort -u > "$REL/built-modules.list"
 mkdir -p "$REL/ko"
-find "$OUT_DIR" "$MOD_ROOT" -type f -name '*.ko' -exec cp -f {} "$REL/ko/" \; 2>/dev/null || true
+find -L "$OUT_DIR" "$MOD_ROOT" "$HERE/sm8475-modules" -type f -name '*.ko' -exec cp -f {} "$REL/ko/" \; 2>/dev/null || true
 
 # 设备侧模块加载清单 (首次核对 380 用)
 for f in modules.load.vendor_dlkm modules.load.first_stage modules.load.recovery; do
