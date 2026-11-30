@@ -13,6 +13,9 @@
 #   乙 = 同树重编 vmlinux + 全部板级/vendor ko, 产物整套替换 vendor_dlkm,
 #       不再依赖本机 233 基线的 ko; CRC 自洽即可, 不跨树对齐 KMI。
 #
+# !!! 草案 v0.6 (2026-11-30): external 段改为走各模块顶层 Makefile 入口(传 KERNEL_SRC/M/O/
+#     ARCH/LLVM), 修复 _ROOT 变量为空致 Kbuild include /config/*.conf 失败 (#7 mmrm);
+#     建 sm8475-modules 软链兼容 display KBUILD_EXTRA_SYMBOLS 目录名假设。
 # !!! 草案 v0.5 (2026-11-29): v0.4 修复退出码后已过 kernel/modules/KSU setup;
 #     卡在 merge_config.sh "output directory out-b does not exist", 已补 mkdir -p OUT_DIR。
 # =============================================================================
@@ -62,7 +65,7 @@ diag_disk() {
 }
 
 # ---- 1. 拉取四仓 (depth=1, 分支 lineage-24.0) ----
-# 实测 runner 根盘 73G/可用 32G, 空间与 inode 均充足; 失败为 git 协议偶发断连
+# 实测 runner 根盘 73G/可用 32G, 空间与 inode 均充足; 首轮/次轮失败均为 git 协议偶发断连
 # (checkout 到一定比例被重置), 非磁盘问题。对策: 每仓重试 3 次退避; clone 记录 HEAD 后删 .git。
 # hard=1: kernel/modules 为编译硬依赖, 三次仍败则 die; hard=0: devicetrees/device 当前阶段不参与
 #         vmlinux/ko 编译 (dts 挂载、modules.load 复制为后置用途), 失败降级 warning 跳过。
@@ -110,6 +113,10 @@ diag_disk "after all clones"
 
 KERNEL_SRC="$WORK/kernel"
 MOD_ROOT="$WORK/modules"
+
+# display 等族的 KBUILD_EXTRA_SYMBOLS 假定 modules 仓目录名为 sm8475-modules
+# (路径形如 $(OUT_DIR)/../sm8475-modules/qcom/.../Module.symvers), 建软链兼容该目录名。
+ln -sfn "$MOD_ROOT" "$WORK/sm8475-modules"
 
 SUBLEVEL=$(awk '/^SUBLEVEL *=/{print $3}' "$KERNEL_SRC/Makefile")
 log "kernel HEAD: $KERNEL_COMMIT, SUBLEVEL=$SUBLEVEL"
@@ -177,7 +184,19 @@ while IFS= read -r rel; do
   mod_dir="$MOD_ROOT/$rel"
   [ -d "$mod_dir" ] || { log "::warning::模块目录缺失: $rel"; continue; }
   log "  MOD: $rel"
-  make "${TOOL_ARGS[@]}" M="$mod_dir" modules
+  # 必须走模块顶层 Makefile 入口: 它定义 XXX_ROOT=$(KERNEL_SRC)/$(M) 与 KBUILD_OPTIONS
+  # (MODNAME / WLAN_PROFILE / DYNAMIC_SINGLE_CHIP / KBUILD_EXTRA_SYMBOLS 等), 再递归进内核树。
+  # 若直编内核树 `make M=$mod_dir modules`, 这些 _ROOT 变量为空, 模块 Kbuild 里
+  # `include $(XXX_ROOT)/config/*.conf` 会落到 /config/*.conf 报 "No rule to make target"
+  # (run #7 mmrm-driver: /config/waipiommrm.conf 失败根因)。
+  # 命令行显式传 KERNEL_SRC/M/O/ARCH/LLVM, 子 make 经 MAKEFLAGS 继承; M 用绝对路径,
+  # wlan 两变体靠 M 末段(.qca6490/.qca6750)区分芯片, 不可解析成真实目录。
+  make -C "$mod_dir" \
+    KERNEL_SRC="$KERNEL_SRC" \
+    M="$mod_dir" \
+    O="$OUT_DIR" \
+    ARCH="$ARCH" LLVM=1 LLVM_IAS=1 \
+    modules || die "external 模块编译失败: $rel"
 done < "$HERE/ext-modules.list"
 
 # ---- 7. 收集产物 ----
