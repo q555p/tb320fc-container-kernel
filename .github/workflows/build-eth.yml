@@ -97,7 +97,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: tb320fc-route-b-kernel-modules
-          path: route-b/out-b/release/
+          path: |
+            route-b/out-b/release/
+            route-b/debug-release/
           include-hidden-files: true
           if-no-files-found: error
 
