@@ -69,7 +69,10 @@ jobs:
             zip curl zlib1g-dev libc6-dev-i386 libncurses5 libssl-dev \
             libxml2-utils xsltproc unzip python3 bc device-tree-compiler \
             ccache liblz4-tool zstd libelf-dev bc \
-            clang lld llvm
+            clang lld llvm kmod \
+            python3-pyelftools || true
+          # pyelftools apt 包缺失时 pip 兜底; 仍缺则 audit 步降级跳过, 不阻断编译。
+          pip3 install --quiet pyelftools || true
           ccache -M 2G || true
 
       # [TODO] 工具链: 若 runner clang 版本不足以编 5.10 android12-9 GKI,
