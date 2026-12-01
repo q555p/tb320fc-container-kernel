@@ -13,6 +13,13 @@
 #   乙 = 同树重编 vmlinux + 全部板级/vendor ko, 产物整套替换 vendor_dlkm,
 #       不再依赖本机 233 基线的 ko; CRC 自洽即可, 不跨树对齐 KMI。
 #
+# !!! 草案 v0.14 (2026-12-01): 收集段三项加固 (均降级不阻断编译):
+#     ① Module.symvers 旧版 find|head -1 只收 vmlinux 一份, external ko 的 EXPORT 符号
+#        未并入; 改为 vmlinux 份优先 + 并入各 external 目录符号表, 按符号名去重, 形成整套
+#        权威符号表 (供 depmod/跨 ko CRC 校验)。
+#     ② ko 收集后接 pack/depmod_index.sh 生成 modules.dep/alias/softdep; 无 kmod 降级跳过。
+#     ③ 接 pack/audit_undef_syms.py 做全量悬空符号静态核查, 结果落 release/audit-undef-syms.txt;
+#        缺 pyelftools 或有悬空均只 warning, 不阻断产物收集。
 # !!! 草案 v0.13 (2026-11-30): #15 qca6490 ko 已 LD 成功、三层 Leaving 正常, make 全程零 error
 #     输出, 但脚本在 make 返回后的诊断段静默退出: 无 ko 落点回显、无 die 文案、无 tail 尾部。
 #     根因: 276 行诊断前 `set -e` 恢复, 而 283 行 `find ... | wc -l` 漏 `|| true`, pipefail 下
@@ -150,7 +157,7 @@ clone_one "$KERNEL_REPO"   "$WORK/kernel" 1
 diag_disk "after kernel"
 clone_one "$MODULES_REPO"  "$WORK/modules" 1
 clone_one "$DT_REPO"       "$WORK/devicetrees" 0 || true
-clone_one "$DEVICE_REPO"   "$WORK/device" 0 || true
+clone_one "$DEVICE_REPO"  "$WORK/device" 0 || true
 diag_disk "after all clones"
 
 KERNEL_SRC="$WORK/kernel"
@@ -325,10 +332,28 @@ KIMG="$(find "$OUT_DIR" -type f \( -name Image -o -name Image.gz -o -name Image.
 [ -n "$KIMG" ] || die "未找到 Image; 见 build.log"
 cp -f "$KIMG" "$REL/Image"
 
-for f in Module.symvers vmlinux.symvers System.map modules.builtin modules.builtin.modinfo; do
+# 其余内核符号/内置清单: 取首份即可
+for f in vmlinux.symvers System.map modules.builtin modules.builtin.modinfo; do
   SRC="$(find "$OUT_DIR" -name "$f" -type f 2>/dev/null | head -1 || true)"
   [ -n "$SRC" ] && cp -f "$SRC" "$REL/$f" || true
 done
+
+# Module.symvers 合并 (v0.14): 旧版 find|head -1 只收 vmlinux 一份, external ko 的
+# EXPORT 符号未并入, 不能当整套导出白名单。这里先放 vmlinux 份(优先), 再并入各 external
+# 目录的 Module.symvers, 按符号名(第2列)去重保留首条, 形成整套符号表供 depmod/CRC 校验。
+SYMVERS_OUT="$REL/Module.symvers"
+: > "$SYMVERS_OUT"
+VL="$(find "$OUT_DIR" -maxdepth 2 -name Module.symvers -type f 2>/dev/null | head -1 || true)"
+[ -n "$VL" ] && cat "$VL" >> "$SYMVERS_OUT" 2>/dev/null || true
+find -L "$OUT_DIR" "$MOD_ROOT" "$HERE/sm8475-modules" -name Module.symvers -type f 2>/dev/null \
+  | grep -vxF "${VL:-/dev/null}" | while read -r sf; do cat "$sf" >> "$SYMVERS_OUT" 2>/dev/null || true; done \
+  || true
+if [ -s "$SYMVERS_OUT" ]; then
+  awk -F'\t' 'NF>=2 && !seen[$2]++' "$SYMVERS_OUT" | sort -u > "$SYMVERS_OUT.tmp" \
+    && mv "$SYMVERS_OUT.tmp" "$SYMVERS_OUT"
+else
+  rm -f "$SYMVERS_OUT"
+fi
 
 # 展开 .config
 CFG="$(pick "$OUT_DIR/.config" "$KERNEL_SRC/.config" || true)"
@@ -340,6 +365,22 @@ find -L "$OUT_DIR" "$MOD_ROOT" "$HERE/sm8475-modules" -type f -name '*.ko' -prin
   | sort -u > "$REL/built-modules.list" || true
 mkdir -p "$REL/ko"
 find -L "$OUT_DIR" "$MOD_ROOT" "$HERE/sm8475-modules" -type f -name '*.ko' -exec cp -f {} "$REL/ko/" \; 2>/dev/null || true
+
+# depmod 索引 (C1): 有 kmod/depmod 则生成 modules.dep/alias/softdep; 无 depmod 或失败
+# 降级 warning 跳过, 不阻断 ko 产物收集。前缀先用 ramdisk 口径 /lib/modules; vendor_dlkm
+# 侧前缀待该镜像布局确认后另传。
+if [ -f "$HERE/pack/depmod_index.sh" ]; then
+  bash "$HERE/pack/depmod_index.sh" "$REL" "/lib/modules" "$REL" || true
+fi
+
+# 悬空符号静态核查 (C8): pyelftools 可用时跑; 缺依赖/无 ko/返回非 0 均只 warning, 不阻断。
+# 输出落 release/audit-undef-syms.txt 供离线复核。
+if python3 -c "import elftools" 2>/dev/null; then
+  python3 "$HERE/pack/audit_undef_syms.py" "$REL" 2>&1 | tee "$REL/audit-undef-syms.txt" \
+    || echo "::warning::悬空符号核查返回非 0, 详见 audit-undef-syms.txt"
+else
+  echo "::warning::pyelftools 不可用, 跳过悬空符号核查" | tee "$REL/audit-undef-syms.txt"
+fi
 
 # 设备侧模块加载清单 (首次核对 380 用)
 for f in modules.load.vendor_dlkm modules.load.first_stage modules.load.recovery; do
