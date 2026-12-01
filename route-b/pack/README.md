@@ -1,0 +1,96 @@
+# 路线乙打包工具（route-b/pack）
+
+> 状态：ramdisk cpio/lz4 闭环、整镜像段拼回（`pack_vb.py`）、depmod 草案、悬空符号静态核查均已本地跑通；
+> AVB 重算、vendor_dlkm 布局待打包阶段/外部事实。
+> 本目录所有工具只做解包/打包演练，不执行任何刷写。
+
+## vb_ramdisk.py
+
+vendor_boot.img ramdisk 读写库 + 自检入口。
+
+### 已核实布局（见 `../../artifact/ROUTE_B_PACKAGING_PLAN.txt` §2.5）
+- VNDRBOOT v4，page 4096；ramdisk 为 lz4 legacy cpio（magic `02 21 4c 18`）。
+- cpio newc，ko 平铺 `lib/modules/`；索引 modules.dep/alias/softdep/load/load.recovery/blocklist。
+- 条目简单：334 文件 + 4 目录 + 1 trailer，无符号链接、无设备节点，uid/gid 全 0。
+
+### 提供的能力
+- `legacy_decompress(stream)` / `legacy_compress(raw)`：lz4 legacy 逐块（块上限 8MB）解压/压缩。
+- `cpio_parse(data)` → 条目列表（name/ino/mode/uid/gid/nlink/mtime/size/dev/rdev/chksum/content）。
+- `cpio_build(entries)` → newc cpio 字节流。
+- `dump_tree(entries, dir)`：解目录树 + `.cpio-manifest.json` 元数据。
+- `load_tree(dir)`：按 manifest 重建条目（内容以磁盘文件为准）。
+- `extract_ramdisk(img_path)` → `(img, cpio_bytes, (ramdisk_off, ramdisk_end))`。
+
+### 自检（对原厂 stock/vendor_boot.img）
+```
+python3 vb_ramdisk.py ../../stock/vendor_boot.img
+```
+预期输出：
+- `cpio round-trip OK: 339 条目逐一致`
+- `lz4 legacy round-trip OK: ... 解压逐字节一致`
+- `目录树 dump/load round-trip OK: 条目/权限/内容逐一致`
+
+### 替换 ko/索引的后续用法（打包阶段）
+1. `extract_ramdisk` 取 cpio → `dump_tree` 解出目录树。
+2. 替换 `lib/modules/` 下 ko 与索引（dep/alias/softdep 由 depmod 生成，路径前缀 `/lib/modules/<ko>`）。
+3. `load_tree` 重建条目 → `cpio_build` → `legacy_compress` → 交整镜像拼回工具替换 ramdisk 段。
+
+## zip7_list.py
+
+7z 尾目录定向解析器（**不下载/不解压归档文件数据**，只读尾部目录头）。Range 取签名头 →
+EncodedHeader → 目录压缩流 → LZMA1 raw 解压主目录，列出每个条目所属 solid block、解压大小、块内次序。
+
+- 在线：`python3 zip7_list.py --url "<临时直链>" --csv out.csv`（rkey/fldc 短期有效）。
+- 离线：`python3 zip7_list.py --header <解压后目录头.bin> --csv out.csv`。
+- 本对象结论：3 solid block；super_1..4 在 block0（4.19GiB），super_5..7 在 block1（652MiB），
+  block2 仅 QPST Windows 工具。solid LZMA 不可分片定向提取，取 super 基本等于下整包。
+  清单见 `../../artifact/layout-review/zip7_block_mapping.csv`，缓存头在 `../../artifact/layout-review/zip7-cache/`。
+
+## pack_vb.py
+
+vendor_boot.img 整镜像段拼回工具（VNDRBOOT v4，page 4096）。在 vb_ramdisk.py 的 ramdisk 闭环之上，
+负责分段解析与按页对齐重排：header → ramdisk → dtb → ramdisk table → bootconfig → AVB0 blob → 零填充 → AVBf footer。
+
+### 已实测核对的字段（原厂 stock/vendor_boot.img）
+- header（小端）：version@0x08、page@0x0c、vendor_ramdisk_size@0x18、header_size@0x830、dtb_size@0x834、
+  dtb_addr@0x838(u64)、table_size@0x840、entry_num@0x844、entry_size@0x848、bootconfig_size@0x84c。
+- table entry：`u32 ramdisk_size, u32 ramdisk_offset, u32 type, u8 name[32]`，entry_size=108。
+- footer（AVBf，**大端**）：original_image_size@0x0c、vbmeta_offset@0x14、vbmeta_size@0x1c；AVB0 blob 仅 640B，其后到 footer 为零填充。
+- 段边界与实测 magic 逐一对上：ramdisk@4096、DTB@10,919,936、AVB0@17,055,744、footer@100,663,232。
+
+### 能力与自检
+- `parse(img)` → 各段字节 + header/footer 字段；`rebuild(parsed, new_ramdisk=...)` → 重排镜像。
+- 替换 ramdisk 时自动同步 header `vendor_ramdisk_size` 与 table 首条目 `ramdisk_size/offset`，
+  后续 dtb/table/bootconfig/AVB blob 顺移保留，footer `original_image_size/vbmeta_offset` 跟随重算，分区总尺寸不变。
+- 自检：`python3 pack_vb.py ../../stock/vendor_boot.img`
+  - 无改动重排逐字节一致；同内容替换 ramdisk 路径一致；变长/变短后 dtb/bootconfig/avb 段指纹不变，table 仅 size 字段更新。
+
+### 已知边界（打包阶段处理）
+- **不重算 AVB**：AVB0 blob 内部记录各段哈希/偏移，替换 ramdisk 后校验会失效；届时需重算 AVB 或配合 vbmeta 关校验。
+- table 仅同步首条目（本机 entry_num=1）；多 ramdisk 片段场景需扩展逐条同步。
+
+## depmod_index.sh
+
+depmod 索引生成的 CI 候选草案（方案 C1）。`depmod_index.sh <release_dir> [dep_prefix] [out_dir]`：
+从 ko vermagic 提取 release 名 → 搭 `lib/modules/<release>/` staging → `depmod -b staging -F System.map <release>`
+→ 回收 `modules.dep/alias/softdep`；dep 行前缀归一化为 `<prefix>/`（默认 `/lib/modules`，原厂 ramdisk 口径）。
+
+- 本地干跑：release 提取、383 ko 识别、dep 前缀 sed 归一化均正确；无 kmod 时 warning 降级 exit 0，不阻断 ko 收集。
+- 进 CI 前待验证：runner 是否带 kmod；x86_64 depmod 解析 aarch64 ko 是否正确；输出注释头/字段顺序是否与原厂一致。
+- vendor_dlkm 侧前缀待该镜像布局确认后另传。
+
+## audit_undef_syms.py
+
+全量 ko 未定义符号悬空静态核查。遍历 `release/ko/*.ko`，取 `.symtab` 的 SHN_UNDEF 符号为需求，
+供给 = vmlinux `System.map` ∪ 各 ko `__ksymtab_strings`（EXPORT_SYMBOL）；差集即悬空符号。
+
+- 运行：`python3 audit_undef_syms.py [release_dir]`（不传参取 `$RELEASE_DIR` 或本地 r16 默认路径；CI 传 `$REL`）。
+- 有悬空符号退出码 1，无 ko/缺依赖降级退出 0 并 warning。
+- r16 结果：383 ko 未定义符号全部有供给，无真悬空；相机族 11 ko 悬空=0，二阶依赖 14 ko 全编出（见方案 C8）。
+- **口径注意**：r16 回收的 `Module.symvers` 未并入 external ko 导出，不能当整套白名单；本脚本不依赖它，仅作旁证打印。
+- 局限：只判符号名是否存在，不校 CRC/vermagic；跨 ko 是否允许引用以 EXPORT_SYMBOL 为准（已按 ksymtab 收紧）。
+
+## 待办（阻塞在外部事实）
+- vendor_dlkm.img 解包/重打：本地无该镜像（super 内）；整包 solid 不可定向取，优先真机
+  `ls /vendor_dlkm/lib/modules`、`mount|grep dlkm`、`df -T` 读布局，另起模块。
+- depmod 段并入 CI 收集段：草案脚本就绪，待打包路径与索引前缀口径定了、runner depmod 验证通过后再进；推远端/触发 CI 属外部写操作，需确认。
