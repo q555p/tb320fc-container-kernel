@@ -68,7 +68,11 @@ jobs:
           sudo apt-get install -y -qq git-core gnupg flex bison build-essential \
             zip curl zlib1g-dev libc6-dev-i386 libncurses5 libssl-dev \
             libxml2-utils xsltproc unzip python3 bc device-tree-compiler \
-            ccache liblz4-tool zstd libelf-dev bc
+            ccache liblz4-tool zstd libelf-dev bc \
+            clang lld llvm kmod \
+            python3-pyelftools || true
+          # pyelftools apt 包缺失时 pip 兜底; 仍缺则 audit 步降级跳过, 不阻断编译。
+          pip3 install --quiet pyelftools || true
           ccache -M 2G || true
 
       # [TODO] 工具链: 若 runner clang 版本不足以编 5.10 android12-9 GKI,
@@ -93,10 +97,13 @@ jobs:
           ./route-b/build-eth.sh
 
       - name: 上传产物 (内核 + ko 清单)
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: tb320fc-route-b-kernel-modules
-          path: route-b/out-b/release/
+          path: |
+            route-b/out-b/release/
+            route-b/debug-release/
           include-hidden-files: true
           if-no-files-found: error
 
