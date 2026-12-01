@@ -82,7 +82,7 @@ def cpio_build(entries) -> bytes:
         name = e["name"].encode("utf-8") + b"\0"
         hdr = "".join([
             CPIO_MAGIC.decode(),
-            _hex8(e["ino"]), _hex8(e["mode"]), _hex8(e["uid"]), _hex8(e["gide"] if False else e["gid"]),
+            _hex8(e["ino"]), _hex8(e["mode"]), _hex8(e["uid"]), _hex8(e["gid"]),
             _hex8(e["nlink"]), _hex8(e["mtime"]), _hex8(e["size"]),
             _hex8(e["devmaj"]), _hex8(e["devmin"]),
             _hex8(e["rdevmaj"]), _hex8(e["rdevmin"]),
