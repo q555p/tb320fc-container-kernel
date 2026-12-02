@@ -15,7 +15,9 @@
 #   hash 算法     sha256；data/hash block 4096；fec_num_roots 2
 #   目录结构      /lib/modules/ 平铺 *.ko + 5 索引（无 <release> 版本子目录）
 #   索引文件      modules.dep / modules.alias / modules.load / modules.softdep / modules.blocklist
-#   root digest   d2169f97…0098（原厂基线；重打后由新数据区重算，不复用）
+#   root digest   98a3ac1ac4a73b64398b5faf1804216a593747d91bdaf2f7c06d9db35f7818b0
+#   salt          53d2169f97e123fb6a9114d0da5a48dafe40d9d0e9cc33e55d723e9d7bdb8e00
+#                 （digest/salt 为原厂基线对照；重打后由新数据区重算，不复用）
 #
 # 用法:
 #   pack_dlkm_img.sh --release <release_dir> --side-list <dlkm_side.txt> \
