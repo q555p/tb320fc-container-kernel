@@ -1,7 +1,7 @@
 # 路线乙打包工具（route-b/pack）
 
-> 状态：ramdisk cpio/lz4 闭环、整镜像段拼回（`pack_vb.py`）、depmod 草案、悬空符号静态核查均已本地跑通；
-> AVB 重算、vendor_dlkm 布局待打包阶段/外部事实。
+> 状态：ramdisk cpio/lz4 闭环、整镜像段拼回（`pack_vb.py`）、depmod/strip/merge 草案、
+> vendor_dlkm ext4 重打草案均已本地跑通；AVB 树/FEC 重建与主 vbmeta 回写待 runner/真机。
 > 本目录所有工具只做解包/打包演练，不执行任何刷写。
 
 ## vb_ramdisk.py
@@ -77,7 +77,40 @@ depmod 索引生成的 CI 候选草案（方案 C1）。`depmod_index.sh <releas
 
 - 本地干跑：release 提取、383 ko 识别、dep 前缀 sed 归一化均正确；无 kmod 时 warning 降级 exit 0，不阻断 ko 收集。
 - 进 CI 前待验证：runner 是否带 kmod；x86_64 depmod 解析 aarch64 ko 是否正确；输出注释头/字段顺序是否与原厂一致。
-- vendor_dlkm 侧前缀待该镜像布局确认后另传。
+- vendor_dlkm 侧前缀 `/vendor/lib/modules`（镜像布局已核：`/lib/modules` 平铺）。
+
+## strip_ko.sh
+
+ko strip-debug 打包前置（`strip_ko.sh <release_dir> [out_subdir]`，默认子目录 `strip-ko/`）。
+- raw ko 保留在 `ko/` 供 audit/符号复核；strip 产物另置 `strip-ko/`，附 `strip_size.tsv`（basename.raw.strip 三列）与 `strip-strip.log`。
+- 只去 `.debug_*` 段，保留 `.modinfo/.symtab/__versions/__ksymtab*/重定位节`；**不用** `--strip-unneeded`（REL ko 去本地符号有破坏重定位风险）。
+- 工具优先级：`llvm-strip --strip-debug` → `aarch64-linux-gnu-strip --strip-debug` → `objcopy -I elf64-little -O elf64-little --strip-debug`（通用 ELF 后端兜底）；不调裸 `strip`（未编 aarch64 后端的 host binutils 报 format 错）。
+- 工具缺失/个别 ko 失败降级 warning，不阻断产物收集。#17 离线实测：385/385 成功，全量 1130.4→72.4 MiB；runner 侧应优先 llvm-strip 复跑确认。
+
+## merge_load_lists.py
+
+load 清单合并（打包机侧工具，`merge_load_lists.py --release <dir> --factory-first <...> --factory-recovery <...> --factory-dlkm <...> --out <dir>`）。
+- 以产物现有 load 清单为基底，按原厂真机索引补回「已编出 ∩ 原厂列出 − 基底已有」的 ko；未编出项（blocklist 测试模块、未载 WLAN 变体）跳过。
+- 输入 `built-modules.list` + 三档 `modules.load.*` + 原厂三份索引；输出合并后三档清单 + `merge-report.txt`。
+- **定位打包机侧**：原厂索引（rom_config/、dlkm-index/）当前在本地 artifact，不绑进可编译树；CI 收集段仍只复制社区设备树清单。
+- #17 干跑：first_stage 无追加；recovery 补 smsc/smsc95xx/nt36523-spi 全覆盖原厂；dlkm 补同 3 个，跳过 mmrm_test_module、qca_cld3_kiwi。
+
+## pack_dlkm_img.sh
+
+vendor_dlkm.img 重打模块草案（P1）。把 dlkm 侧 ko + 索引按原厂 ext4 布局铺排，打数据镜像；
+`--avb` 时调 avbtool 追加 hashtree/FEC/footer。
+- 用法：`pack_dlkm_img.sh --release <dir> --side-list <dlkm_side.txt> [--strip-dir <dir>]
+  [--factory-blocklist <file>] --out <dir> [--avb] [--img-cap <bytes>]`。
+- 布局对齐原厂 dm-5 实体：`/lib/modules/` 平铺 ko + `modules.dep/alias/load/softdep/blocklist`，
+  无 `<release>` 版本子目录；ext4 4K 块、卷名 vendor_dlkm、`-m 0`、`^has_journal`（原厂无日志）。
+- 容量闸门：stage 4K 对齐后 ≤ 数据区 121,085,952 B；超界退出 2，需 lpunpack/lpmake 扩 super。
+- AVB 基线（实体解出）：sha256、block 4096、fec_roots=2；salt 重建时新生成，不复用原厂 digest。
+- #17 干跑：279 ko + 5 索引入镜像，stage 66.7 MiB、ext4 75.1 MiB，远低于整卷 117.4 MiB。
+- superblock 已对照原厂 dm-10 实测对齐：features（关 journal/64bit/flex_bg/csum/resize_inode、
+  开 uninit_bg）、signed_directory_hash、inode 320/256、block 4096、reserved 0；唯一差
+  shared_blocks（后处理特性，创建时不可开）。
+- runner 待验证：属主 root/root（chown 段本地非 root 降级）、vendor_file:s0 xattr、
+  dep 前缀 `/vendor/lib/modules`、avbtool 复核 descriptor。
 
 ## audit_undef_syms.py
 
@@ -90,7 +123,12 @@ depmod 索引生成的 CI 候选草案（方案 C1）。`depmod_index.sh <releas
 - **口径注意**：r16 回收的 `Module.symvers` 未并入 external ko 导出，不能当整套白名单；本脚本不依赖它，仅作旁证打印。
 - 局限：只判符号名是否存在，不校 CRC/vermagic；跨 ko 是否允许引用以 EXPORT_SYMBOL 为准（已按 ksymtab 收紧）。
 
-## 待办（阻塞在外部事实）
-- vendor_dlkm.img 解包/重打：本地无该镜像（super 内）；整包 solid 不可定向取，优先真机
-  `ls /vendor_dlkm/lib/modules`、`mount|grep dlkm`、`df -T` 读布局，另起模块。
-- depmod 段并入 CI 收集段：草案脚本就绪，待打包路径与索引前缀口径定了、runner depmod 验证通过后再进；推远端/触发 CI 属外部写操作，需确认。
+## 待办
+- ~~vendor_dlkm.img 解包/重打~~：dm-10/dm-5 整卷已取回解包（见 artifact 两份 review），
+  布局/AVB 基线核对闭合；重打模块 `pack_dlkm_img.sh` 草案已落地并 #17 干跑通过。
+  剩余 runner 侧：feature/属主/xattr 对齐、avbtool 重建树/FEC、主 vbmeta descriptor 回写。
+- depmod 双侧分流：CI 整套 depmod 仅作旁证；打包机侧按 ram_side/dlkm_side 各跑一次
+  （前缀 `/lib/modules`、`/vendor/lib/modules`），待 runner depmod 解析 aarch64 ko 验证通过。
+- strip/merge/dlkm-img 草案已入仓 main；**触发 CI 编译、刷写设备仍属外部写操作，需明确确认**。
+  runner 侧待验证：llvm-strip 产物与 objcopy 兜底一致性、depmod 索引字段与原厂对齐、
+  mke2fs feature/属主/xattr 与原厂 superblock 对齐、avbtool descriptor 复核。
