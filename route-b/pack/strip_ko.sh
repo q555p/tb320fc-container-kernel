@@ -3,7 +3,7 @@
 # ko strip-debug · 路线乙打包前置草案
 #
 # 背景：编出的 *.ko 带大量 .debug_* 段，打包前去调试段缩体积（#17 实测全量
-# 1130.4 MiB → strip-debug 72.4 MiB，压缩比 6.4%；dlkm 侧 63.5 MiB < 原厂 ≈113.6）。
+# 1130.4 MiB → strip-debug 72.4 MiB，压缩比 6.4%；dlkm 侧 63.5 MiB < dlkm 数据区可用上限 ≈113.6 MiB）。
 #
 # 纪律:
 #   - 只去 .debug_* 段, 保留 .modinfo/.symtab/__versions/__ksymtab*/重定位节;
