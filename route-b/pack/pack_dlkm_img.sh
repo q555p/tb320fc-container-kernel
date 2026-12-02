@@ -1,0 +1,188 @@
+#!/usr/bin/env bash
+# -*- coding: utf-8 -*-
+# vendor_dlkm.img 重打 · 路线乙打包模块草案（P1）
+#
+# 背景：原厂 vendor_dlkm 为 super 内逻辑分区，dm-10 数据视图 / dm-5 整卷已取回解包
+# （artifact/ROUTE_B_VENDOR_DLKM_IMG_REVIEW.md、ROUTE_B_VENDOR_DLKM_FULL_REVIEW.md）。
+# 本脚本把 #17 产物中 dlkm 侧 ko + 索引按原厂 ext4 目录结构铺排，打数据镜像；
+# AVB hashtree/FEC 重建段在 runner 带 avbtool 时可选执行。
+#
+# 原厂基线（从 dm-5 整卷实体解出，勿改）:
+#   分区名        vendor_dlkm
+#   文件系统      ext4, block 4096, 卷名 vendor_dlkm
+#   数据区上限    121,085,952 B（dm-10 视图；dm-verity image_size）
+#   整卷上限      123,109,376 B（含 tree 958,464 + FEC 966,656 + pad 98,304）
+#   hash 算法     sha256；data/hash block 4096；fec_num_roots 2
+#   目录结构      /lib/modules/ 平铺 *.ko + 5 索引（无 <release> 版本子目录）
+#   索引文件      modules.dep / modules.alias / modules.load / modules.softdep / modules.blocklist
+#   root digest   d2169f97…0098（原厂基线；重打后由新数据区重算，不复用）
+#
+# 用法:
+#   pack_dlkm_img.sh --release <release_dir> --side-list <dlkm_side.txt> \
+#       [--strip-dir <strip-ko-dir>] [--factory-blocklist <modules.blocklist>] \
+#       --out <out_dir> [--avb] [--img-cap <bytes>]
+#
+#     --release        #17 release 目录（含 ko/、modules.dep/alias/softdep、
+#                      #                modules.load.vendor_dlkm、System.map）
+#     --side-list      dlkm 侧裸名清单（一行一个，无 .ko 后缀；取自 ko_split.json
+#                      #                的 dlkm_side）
+#     --strip-dir      strip 后 ko 目录（优先）；缺省回退 release/ko/（raw）
+#     --factory-blocklist 原厂 modules.blocklist（打包机侧参照，不进 CI 树）
+#     --out            输出目录（stage/、ext4.img、可选 full.img、manifest）
+#     --avb            调 avbtool 追加 hashtree/FEC/footer；缺省只出裸 ext4
+#     --img-cap        数据区容量闸门，默认 121,085,952 B
+#
+# 已本地实测对齐（#17 干跑 dumpe2fs 对照原厂 dm-10 superblock）:
+#   - features：关 has_journal/64bit/flex_bg/metadata_csum/resize_inode，开 uninit_bg；
+#     #     signed_directory_hash 为默认 flags；inode 320 / inode size 256；block 4096；reserved 0。
+#   - 属主：staging chown -R 0:0（本地非 root 降级 warning，runner 以 root 执行）。
+#   - 唯一 feature 差：shared_blocks（后处理共享块特性，mke2fs 创建阶段不支持；新建 ko
+#     #     独立块，不影响功能；是否需后处理开启留 runner 对照原厂定）。
+#
+# 待 runner 实跑确认:
+#   - SELinux xattr（vendor_file:s0）：mke2fs -d 不设 security xattr，需 setfattr 对齐，
+#     #     或确认 init 挂载后上下文按 fstab/file_contexts 恢复；
+#   - dep 行前缀：dlkm 侧运行时路径 /vendor/lib/modules，与原厂索引字段对齐；
+#   - avbtool 是否随 runner 提供；add_hashtree_footer 产出的 tree/FEC 偏移、
+#     #     digest 与本基线参数逐项复核；
+#   - inode 余量：-N 320 按原厂对齐；若 runner 编出 ko 超过约 315 个需放宽 -N。
+#   - inode 时间戳原厂为 2009-01-01 规范时间；不影响启动，可选对齐。
+#
+# 降级纪律：avbtool / depmod 缺失只 warning 跳过，不阻断数据镜像产出。
+set -u
+
+REL=""; SIDE=""; STRIP=""; BLK=""; OUT=""; AVB=0; CAP=121085952
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --release) REL="$2"; shift 2;;
+    --side-list) SIDE="$2"; shift 2;;
+    --strip-dir) STRIP="$2"; shift 2;;
+    --factory-blocklist) BLK="$2"; shift 2;;
+    --out) OUT="$2"; shift 2;;
+    --avb) AVB=1; shift;;
+    --img-cap) CAP="$2"; shift 2;;
+    *) echo "::error::未知参数 $1" >&2; exit 1;;
+  esac
+done
+
+[ -n "$REL" ] && [ -d "$REL" ] || { echo "::error::--release 目录缺失" >&2; exit 1; }
+[ -n "$SIDE" ] && [ -f "$SIDE" ] || { echo "::error::--side-list 缺失" >&2; exit 1; }
+[ -n "$OUT" ] || { echo "::error::--out 缺失" >&2; exit 1; }
+
+# 选 ko 来源目录：优先 strip 产物，回退 raw ko/
+KO_SRC="$REL/ko"
+if [ -n "$STRIP" ] && [ -d "$STRIP" ]; then KO_SRC="$STRIP"; fi
+[ -d "$KO_SRC" ] || { echo "::error::ko 目录不存在: $KO_SRC" >&2; exit 1; }
+
+STAGE="$OUT/stage/lib/modules"
+mkdir -p "$STAGE"
+
+# 1. 铺排 dlkm 侧 ko（平铺，无版本子目录）
+declare -a MISSING=()
+copied=0
+while IFS= read -r name; do
+  [ -z "$name" ] && continue
+  src="$KO_SRC/$name.ko"
+  if [ -f "$src" ]; then
+    cp -f "$src" "$STAGE/$name.ko"
+    copied=$((copied+1))
+  else
+    MISSING+=("$name")
+  fi
+done < "$SIDE"
+
+echo "::dlkm-img::铺排 ko=$copied  来源=$KO_SRC"
+if [ ${#MISSING[@]} -gt 0 ]; then
+  echo "::warning::未找到 ko（${#MISSING[@]}）: ${MISSING[*]}" >&2
+fi
+
+# 2. 铺排索引（文件名对齐原厂镜像口径）
+copy_idx() {  # src_name dst_name
+  if [ -f "$REL/$1" ]; then cp -f "$REL/$1" "$STAGE/$2"; echo "::dlkm-img::索引 $2"; fi
+}
+copy_idx modules.dep       modules.dep
+copy_idx modules.alias     modules.alias
+copy_idx modules.softdep    modules.softdep
+copy_idx modules.load.vendor_dlkm modules.load
+if [ -n "$BLK" ] && [ -f "$BLK" ]; then
+  cp -f "$BLK" "$STAGE/modules.blocklist"
+  echo "::dlkm-img::索引 modules.blocklist（原厂参照）"
+else
+  echo "::warning::未提供 --factory-blocklist，modules.blocklist 留空" >&2
+fi
+
+# 2b. 属主对齐原厂 root/root（0:0）；非 root 构建环境 chown 失败降级 warning，不阻断
+if command -v chown >/dev/null 2>&1; then
+  chown -R 0:0 "$OUT/stage" 2>/dev/null \
+    || echo "::warning::chown 0:0 失败（需 root），文件保留构建属主，runner 以 root 重跑" >&2
+fi
+
+# 2c. SELinux xattr 对齐原厂：security.selinux = u:object_r:vendor_file:s0（ko 与目录同标签，
+#     原值 26 B 含结尾 NUL）。security.* xattr 需 CAP_SYS_ADMIN，非 root 降级 warning。
+SELINUX_LABEL="u:object_r:vendor_file:s0"
+if command -v setfattr >/dev/null 2>&1; then
+  find "$OUT/stage" -depth -print0 | while IFS= read -r -d '' p; do
+    setfattr -n security.selinux -v "$SELINUX_LABEL" "$p" 2>/dev/null
+  done \
+  || echo "::warning::setfattr selinux 失败（需 root/CAP_SYS_ADMIN），runner 以 root 重跑或由 init 上下文恢复" >&2
+else
+  echo "::warning::setfattr 不可用，SELinux xattr 留 runner/init 处理" >&2
+fi
+
+# 3. 容量闸门（块占用，4K 对齐）
+stage_bytes=$(du -sb "$OUT/stage" | awk '{print $1}')
+aligned=$(( (stage_bytes + 4095) / 4096 * 4096 ))
+echo "::dlkm-img::stage 占用 ${stage_bytes} B，4K 对齐 ${aligned} B，闸门上限 ${CAP} B"
+if [ "$aligned" -gt "$CAP" ]; then
+  echo "::error::超出数据区上限 $(( (aligned-CAP)/1024 )) KiB，需 lpunpack/lpmake 扩 super 或再裁剪" >&2
+  exit 2
+fi
+
+# 4. 打 ext4 数据镜像（不超原厂整卷 123,109,376；30,056 块）
+IMG="$OUT/vendor_dlkm.ext4.img"
+BLOCK=4096
+data_blocks=$(( aligned / BLOCK ))
+meta_blocks=2048   # inode 表/组表/目录块余量（无 journal，见下）
+blocks=$(( data_blocks + meta_blocks ))
+[ "$blocks" -gt 30056 ] && blocks=30056
+
+if ! command -v mke2fs >/dev/null 2>&1; then
+  echo "::error::mke2fs 不可用，无法生成 ext4" >&2; exit 1
+fi
+rm -f "$IMG"
+# feature 对齐原厂 dm-10 superblock：
+#   关 has_journal/64bit/flex_bg/metadata_csum/resize_inode；开 uninit_bg；
+#   signed_directory_hash 为默认 flags（已对齐）；-m 0 保留块为 0；-N 320 inode。
+#   shared_blocks 为后处理共享块特性，mke2fs 创建阶段不支持开启（新建 ko 独立块，不影响功能）。
+mke2fs -t ext4 -b "$BLOCK" -m 0 -N 320 \
+  -O ^has_journal,^64bit,^flex_bg,^metadata_csum,^resize_inode,uninit_bg \
+  -L vendor_dlkm -d "$OUT/stage" -F "$IMG" "$blocks" >/dev/null 2>&1 \
+  || { echo "::error::mke2fs 失败" >&2; exit 1; }
+echo "::dlkm-img::ext4 数据镜像 -> $IMG ($(stat -c%s "$IMG") B)"
+
+# 5. AVB hashtree/FEC 重建（可选；runner 带 avbtool）
+if [ "$AVB" -eq 1 ]; then
+  FULL="$OUT/vendor_dlkm_full.img"
+  if ! command -v avbtool >/dev/null 2>&1; then
+    echo "::warning::avbtool 不可用，跳过 hashtree/FEC 重建；裸 ext4 已留存" >&2
+  else
+    SALT=$(openssl rand -hex 32 2>/dev/null || echo "0000000000000000000000000000000000000000000000000000000000000000")
+    avbtool add_hashtree_footer \
+      --image "$IMG" \
+      --partition-name vendor_dlkm \
+      --algorithm sha256 \
+      --block-size 4096 \
+      --fec-num-roots 2 \
+      --salt "$SALT" \
+      --output "$FULL" \
+      || { echo "::error::add_hashtree_footer 失败" >&2; exit 1; }
+    echo "::dlkm-img::整卷(含树/FEC) -> $FULL"
+    # 回读 descriptor 参数，写 manifest 供主 vbmeta 回写
+    avbtool info_image --image "$FULL" --show-hash-tree >> "$OUT/avb_manifest.txt" 2>&1 \
+      || echo "::warning::info_image 回读失败" >&2
+  fi
+else
+  echo "::dlkm-img::未启用 --avb；AVB 段待 runner 重建"
+fi
+
+echo "::dlkm-img::完成。stage=$OUT/stage  ext4=$IMG"
