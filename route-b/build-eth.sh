@@ -13,6 +13,10 @@
 #   乙 = 同树重编 vmlinux + 全部板级/vendor ko, 产物整套替换 vendor_dlkm,
 #       不再依赖本机 233 基线的 ko; CRC 自洽即可, 不跨树对齐 KMI。
 #
+# !!! 草案 v0.15 (2026-12-02): 收集段接 pack/strip_ko.sh 出 strip-debug 产物。
+#     raw ko 仍留 ko/ 供 audit; strip-ko/ 另置并附 strip_size.tsv 前后尺寸。仅去 .debug_*
+#     段, 保留 .symtab/__versions/__ksymtab*/重定位; 不用 --strip-unneeded。工具/失败降级
+#     warning 不阻断。depmod 注释补打包机双侧分流口径 (ram /lib/modules, dlkm /vendor/lib/modules)。
 # !!! 草案 v0.14 (2026-12-01): 收集段三项加固 (均降级不阻断编译):
 #     ① Module.symvers 旧版 find|head -1 只收 vmlinux 一份, external ko 的 EXPORT 符号
 #        未并入; 改为 vmlinux 份优先 + 并入各 external 目录符号表, 按符号名去重, 形成整套
@@ -366,9 +370,21 @@ find -L "$OUT_DIR" "$MOD_ROOT" "$HERE/sm8475-modules" -type f -name '*.ko' -prin
 mkdir -p "$REL/ko"
 find -L "$OUT_DIR" "$MOD_ROOT" "$HERE/sm8475-modules" -type f -name '*.ko' -exec cp -f {} "$REL/ko/" \; 2>/dev/null || true
 
+# strip-debug (v0.15): raw ko 保留在 ko/ 供 audit/符号复核; strip 产物另置 strip-ko/,
+# 附 strip_size.tsv 前后尺寸。只去 .debug_* 段, 保留 .symtab/__versions/__ksymtab/重定位;
+# 不用 --strip-unneeded。工具缺失/个别 ko 失败均降级 warning, 不阻断产物收集。
+# 工具优先级: llvm-strip → aarch64-linux-gnu-strip → objcopy 通用后端 (见 pack/strip_ko.sh)。
+if [ -f "$HERE/pack/strip_ko.sh" ]; then
+  bash "$HERE/pack/strip_ko.sh" "$REL" || true
+fi
+
 # depmod 索引 (C1): 有 kmod/depmod 则生成 modules.dep/alias/softdep; 无 depmod 或失败
-# 降级 warning 跳过, 不阻断 ko 产物收集。前缀先用 ramdisk 口径 /lib/modules; vendor_dlkm
-# 侧前缀待该镜像布局确认后另传。
+# 降级 warning 跳过, 不阻断 ko 产物收集。
+# 注: CI 此轮是整套 depmod, 仅作自洽旁证, 前缀用 ramdisk 口径 /lib/modules。
+# 打包机侧须按 ram_side / dlkm_side 分流后各跑一次:
+#   ramdisk  → depmod_index.sh <stage_ram>  /lib/modules
+#   dlkm     → depmod_index.sh <stage_dlkm> /vendor/lib/modules
+# 不可把整套 dep 直接切进两侧镜像。
 if [ -f "$HERE/pack/depmod_index.sh" ]; then
   bash "$HERE/pack/depmod_index.sh" "$REL" "/lib/modules" "$REL" || true
 fi
