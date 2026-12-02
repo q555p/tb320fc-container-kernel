@@ -10,7 +10,7 @@
 #   depmod_index.sh <release_dir> [dep_prefix] [out_dir]
 #     release_dir  含 ko/ 平铺 *.ko 与 System.map 的产物目录
 #     dep_prefix   dep 行 ko 路径前缀，默认 /lib/modules（原厂 ramdisk 口径）；
-#                  vendor_dlkm 侧前缀待该镜像布局确认后另传（§C2/C1）。
+#                  vendor_dlkm 侧前缀用 /vendor/lib/modules（镜像布局已核：/lib/modules 平铺）。
 #     out_dir      三索引输出目录，默认 release_dir。
 #
 # 未验证事项（进 CI 前需在 runner 实跑确认）:
