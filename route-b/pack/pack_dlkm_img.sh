@@ -28,7 +28,7 @@
 #                      #                modules.load.vendor_dlkm、System.map）
 #     --side-list      dlkm 侧裸名清单（一行一个，无 .ko 后缀；取自 ko_split.json
 #                      #                的 dlkm_side）
-#     --strip-dir      strip 后 ko 目录（优先）；缺省回退 release/ko/（raw）
+#     --strip-dir      strip 后 ko 目录（优先）；逐 ko 缺名回退 release/ko/（raw）
 #     --factory-blocklist 原厂 modules.blocklist（打包机侧参照，不进 CI 树）
 #     --out            输出目录（stage/、ext4.img、可选 full.img、manifest）
 #     --avb            调 avbtool 追加 hashtree/FEC/footer；缺省只出裸 ext4
@@ -64,7 +64,7 @@ while [ $# -gt 0 ]; do
     --factory-etc) ETC="$2"; shift 2;;
     --out) OUT="$2"; shift 2;;
     --avb) AVB=1; shift;;
-    --img-cap) CAP="$2"; shift 2;;
+    --img-cap) CAP="$2"; shift;;
     *) echo "::error::未知参数 $1" >&2; exit 1;;
   esac
 done
@@ -73,21 +73,27 @@ done
 [ -n "$SIDE" ] && [ -f "$SIDE" ] || { echo "::error::--side-list 缺失" >&2; exit 1; }
 [ -n "$OUT" ] || { echo "::error::--out 缺失" >&2; exit 1; }
 
-# 选 ko 来源目录：优先 strip 产物，回退 raw ko/
-KO_SRC="$REL/ko"
+# 选 ko 来源目录：优先 strip 产物；逐 ko 在 strip 目录缺名时回退 raw ko/。
+RAW="$REL/ko"
+KO_SRC="$RAW"
 if [ -n "$STRIP" ] && [ -d "$STRIP" ]; then KO_SRC="$STRIP"; fi
-[ -d "$KO_SRC" ] || { echo "::error::ko 目录不存在: $KO_SRC" >&2; exit 1; }
+[ -d "$RAW" ] || { echo "::error::raw ko 目录不存在: $RAW" >&2; exit 1; }
 
 STAGE="$OUT/stage/lib/modules"
 mkdir -p "$STAGE"
 
 # 1. 铺排 dlkm 侧 ko（平铺，无版本子目录）
 declare -a MISSING=()
-copied=0
+copied=0; from_strip=0; from_raw=0
 while IFS= read -r name; do
   [ -z "$name" ] && continue
-  src="$KO_SRC/$name.ko"
-  if [ -f "$src" ]; then
+  src=""
+  if [ -n "$STRIP" ] && [ -f "$STRIP/$name.ko" ]; then
+    src="$STRIP/$name.ko"; from_strip=$((from_strip+1))
+  elif [ -f "$RAW/$name.ko" ]; then
+    src="$RAW/$name.ko"; from_raw=$((from_raw+1))
+  fi
+  if [ -n "$src" ]; then
     cp -f "$src" "$STAGE/$name.ko"
     copied=$((copied+1))
   else
@@ -95,7 +101,7 @@ while IFS= read -r name; do
   fi
 done < "$SIDE"
 
-echo "::dlkm-img::铺排 ko=$copied  来源=$KO_SRC"
+echo "::dlkm-img::铺排 ko=$copied  strip=$from_strip raw=$from_raw  优先=$KO_SRC"
 if [ ${#MISSING[@]} -gt 0 ]; then
   echo "::warning::未找到 ko（${#MISSING[@]}）: ${MISSING[*]}" >&2
 fi
