@@ -132,17 +132,30 @@ jobs:
             || echo "::warning::部分打包依赖安装失败, 对应步骤降级跳过"
           df -h
 
-      - name: 准备 avbtool (reference/avbtool.py 由打包物料注入; 包装进 PATH)
+      - name: 准备 avbtool
         run: |
-          mkdir -p "$HOME/.local/bin"
+          mkdir -p "$HOME/.local/bin" reference
+          # avbtool 为 AOSP external/avb 单文件 Python (243KB); 不入私有仓, 从 LineageOS
+          # mirror 固定拉取, sha256 钉死对拍本地留存版 (avbtool 1.4, 5958 行)。上游漂移
+          # 会致 sha 不符而删除降级, 不会静默换版。
+          AVBTOOL_URL="https://raw.githubusercontent.com/LineageOS/android_external_avb/master/avbtool.py"
+          AVBTOOL_SHA="aa080bb3dd613cbbcaea410a8cff62225811fc79a4af05613a63ec3acec7ab92"
+          curl -fsSL "$AVBTOOL_URL" -o reference/avbtool.py \
+            || echo "::warning::avbtool 下载失败, AVB 段降级 (裸 ext4 仍产出)"
           if [ -f reference/avbtool.py ]; then
-            printf '#!/bin/sh\nexec python3 "%s/reference/avbtool.py" "$@"\n' "$GITHUB_WORKSPACE" \
-              > "$HOME/.local/bin/avbtool"
-            chmod +x "$HOME/.local/bin/avbtool"
-            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-            avbtool version || echo "::warning::avbtool 自检未过"
+            got=$(sha256sum reference/avbtool.py | awk '{print $1}')
+            if [ "$got" = "$AVBTOOL_SHA" ]; then
+              printf '#!/bin/sh\nexec python3 "%s/reference/avbtool.py" "$@"\n' "$GITHUB_WORKSPACE" \
+                > "$HOME/.local/bin/avbtool"
+              chmod +x "$HOME/.local/bin/avbtool"
+              echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+              avbtool version || echo "::warning::avbtool 自检未过"
+            else
+              echo "::warning::avbtool sha256 不符 (got $got), 删除并降级; 期望 $AVBTOOL_SHA"
+              rm -f reference/avbtool.py
+            fi
           else
-            echo "::warning::reference/avbtool.py 缺失, AVB 段降级 (裸 ext4 仍产出)"
+            echo "::warning::avbtool 不可用, AVB 段降级 (裸 ext4 仍产出)"
           fi
 
       # download-artifact@v4 对 path 前缀的保留/剥离行为不固定; 落到独立 dl/ 目录,
@@ -208,6 +221,5 @@ jobs:
         run: |
           echo "本 job 仅出 vendor_dlkm 草案镜像。"
           echo "待补: 原厂 base vbmeta/boot/vendor_boot/dtbo 大基线镜像 (Release 附件 baseline-1.1.478),"
-          echo "      avbtool.py 打包物料注入 reference/;"
           echo "      patch-boot.py 换核、pack_vb.py 拼回 vendor_boot、rebuild_vbmeta.py 重组主 vbmeta。"
           echo "签名: 当前 NONE 未签名; 过校验须原厂私钥或真机关校验 (真机环节用户执行)。"
