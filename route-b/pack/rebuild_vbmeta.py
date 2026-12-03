@@ -11,9 +11,14 @@ avbtool `make_vbmeta_image --include_descriptors_from_image` 的聚合能力（�
   1. include 旧主 vbmeta：带入未改动分区的 Hash / Hashtree / Chain descriptor、全部 Prop；
   2. include 新打的镜像：其 footer 内 descriptor 同名覆盖旧条目，带入新 digest / 布局。
 
-签名（先不管）：缺省 `--algorithm NONE` 出未签名 vbmeta。设备固化原厂 RSA4096
-公钥（sha1 2597c218…），NONE 或 testkey 自签均验不过；正式定型需原厂私钥（本机无），
-或解锁 BL 下关校验临时引导（真机环节由用户执行）。
+签名：缺省 `--algorithm NONE` 出未签名 vbmeta。设备固化原厂 RSA4096 公钥，
+其 AVB 公钥 blob sha1 `2597c218aae470a130f61162feaae70afd97f011`。本机私钥副本
+（`inspect_keys/testkey_rsa4096.pem`，文件名沿用旧称）已经 `verify_image` 验过原厂
+vbmeta 顶层签名，即原厂根钥；用它正式签名后默认校验链可通过。注：avbtool 显示的公钥
+sha1 是 AVB 序列化公钥 blob 的 sha1，与 openssl SPKI DER 的 sha1 不是同一口径，勿混用。
+
+`--oem-key <priv.pem>` 为原厂私钥便捷预设：等价 `--algorithm SHA256_RSA4096
+--key <priv>`。私钥属敏感根信任物料，不提交入仓，由本地/打包机路径经参数或环境变量注入。
 
 本工具不执行任何刷写；只在打包机/本地重组 vbmeta 镜像。
 
@@ -24,7 +29,7 @@ avbtool `make_vbmeta_image --include_descriptors_from_image` 的聚合能力（�
 用法:
   rebuild_vbmeta.py --base-vbmeta <stock_vbmeta.img> --dlkm-image <vendor_dlkm_full.img> \
       --output <new_vbmeta.img> [--extra-image <new_boot.img> ...] \
-      [--algorithm NONE] [--key <priv>] [--public-key-metadata <pkmd>] \
+      [--oem-key <priv.pem> | --algorithm NONE] [--key <priv>] [--public-key-metadata <pkmd>] \
       [--rollback-index 0] [--avbtool <path>]
 """
 
@@ -45,6 +50,11 @@ BASELINE_DLKM = {
     "root_digest": "98a3ac1ac4a73b64398b5faf1804216a593747d91bdaf2f7c06d9db35f7818b0",
 }
 
+# 原厂根钥 AVB 公钥 blob sha1（avbtool info_image 口径；非 openssl SPKI sha1）。
+# 本机私钥副本派生的公钥 blob 与之逐字节同指纹，已 verify_image 验过原厂 vbmeta。
+OEM_PUB_AVB_SHA1 = "2597c218aae470a130f61162feaae70afd97f011"
+OEM_ALGORITHM = "SHA256_RSA4096"
+
 
 def _run_avbtool(avbtool, args):
     """调 avbtool；avbtool 可为可执行名或 .py 路径（.py 用 python3 调）。"""
@@ -63,6 +73,21 @@ def _run_avbtool(avbtool, args):
 
 def info_image(avbtool, image):
     return _run_avbtool(avbtool, ["info_image", "--image", image])
+
+
+def avb_pub_sha1(avbtool, priv_path):
+    """用 avbtool extract_public_key 派生 AVB 序列化公钥 blob，返回其 sha1（与
+    info_image 的 'Public key (sha1)' 同口径）；失败返回 None。"""
+    import hashlib
+    import tempfile
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".pub") as tmp:
+            _run_avbtool(avbtool, ["extract_public_key", "--key", priv_path,
+                                    "--output", tmp.name])
+            blob = open(tmp.name, "rb").read()
+        return hashlib.sha1(blob).hexdigest()
+    except Exception:
+        return None
 
 
 def parse_descriptors(text):
@@ -120,13 +145,41 @@ def main(argv):
                     help="已重打的 boot/vendor_boot/dtbo 镜像，可重复传入；同名条目覆盖旧值")
     ap.add_argument("--output", required=True)
     ap.add_argument("--algorithm", default="NONE", help="签名算法，缺省 NONE（不签名）")
-    ap.add_argument("--key", default=None, help="RSA 私钥；未定型可留空")
+    ap.add_argument("--key", default=None, help="RSA 私钥；algorithm 非 NONE 时必填")
+    ap.add_argument("--oem-key", default=None,
+                    help="原厂私钥副本路径；等价 --algorithm %s --key <priv>，"
+                         "公钥 blob sha1 %s。私钥不入库，路径/环境变量注入"
+                         % (OEM_ALGORITHM, OEM_PUB_AVB_SHA1))
     ap.add_argument("--public-key-metadata", default=None)
     ap.add_argument("--rollback-index", type=int, default=0)
     ap.add_argument("--rollback-index-location", type=int, default=0)
     ap.add_argument("--flags", type=int, default=0)
     ap.add_argument("--avbtool", default="avbtool")
     args = ap.parse_args(argv)
+
+    # oem-key 便捷预设：未显式给 algorithm/key 时填充；显式参数优先。
+    if args.oem_key:
+        if args.algorithm != "NONE" or args.key:
+            print("::warning::--oem-key 与 --algorithm/--key 同时给出，以后者为准")
+        else:
+            args.algorithm = OEM_ALGORITHM
+            args.key = args.oem_key
+
+    # 签名参数一致性
+    if args.algorithm != "NONE" and not args.key:
+        raise SystemExit("错误: algorithm=%s 需配合 --key 或 --oem-key 私钥" % args.algorithm)
+    if args.key and args.algorithm == "NONE":
+        print("::warning::给了私钥但 algorithm=NONE，私钥将被忽略，输出仍未签名")
+
+    # 私钥公钥指纹核对（AVB blob 口径；命中原厂根钥指纹才提示正式签名，换钥仅告警）
+    if args.key:
+        fp = avb_pub_sha1(args.avbtool, args.key)
+        if fp is None:
+            print("::warning::无法从私钥派生 AVB 公钥指纹（avbtool 不可用或密钥损坏）")
+        elif args.oem_key and fp != OEM_PUB_AVB_SHA1:
+            print("::warning::私钥 AVB 公钥指纹 %s != 预期原厂根钥 %s" % (fp, OEM_PUB_AVB_SHA1))
+        else:
+            print("::vbmeta::签名私钥 AVB 公钥 sha1 = %s" % fp)
 
     # 1. 回读各新镜像 descriptor 做对照
     base_text = info_image(args.avbtool, args.base_vbmeta)
@@ -181,7 +234,8 @@ def main(argv):
         subprocess.run([avbtool] + cmd, check=True)
 
     # 3. 回读断言：被替换分区已指向新 digest；其余分区条目仍在
-    out_desc = parse_descriptors(info_image(avbtool, args.output))
+    out_text = info_image(avbtool, args.output)
+    out_desc = parse_descriptors(out_text)
     replaced_parts = {part for part, _img, _desc in replacements}
     for part, _img, new_desc in replacements:
         if part not in out_desc:
@@ -197,7 +251,7 @@ def main(argv):
     # 4. Prop 重复检测：avbtool 对无 partition_name 的 Prop 不去重，include 新镜像会
     # 把其 footer 内嵌 Prop 一并 extend。取值相同（本路线 fingerprint/patch 未变）则
     # libavb 运行时取首条，不影响校验；取值冲突才是真风险，直接报错。
-    out_props = parse_props(info_image(avbtool, args.output))
+    out_props = parse_props(out_text)
     dup_same, dup_diff = [], []
     for key, vals in out_props.items():
         if len(vals) > 1:
@@ -215,8 +269,20 @@ def main(argv):
     if dup_same:
         print("::warning::重复 Prop 取值相同、取首条生效（不影响校验）: %s"
               % ", ".join(dup_same))
+    m_algo = re.search(r"Algorithm:\s*(\S+)", out_text)
+    m_pub = re.search(r"Public key \(sha1\):\s*(\S+)", out_text)
+    out_algo = m_algo.group(1) if m_algo else "NONE"
+    print("::vbmeta::输出 Algorithm = %s" % out_algo)
+    if m_pub:
+        print("::vbmeta::输出公钥 sha1 = %s" % m_pub.group(1))
     if args.algorithm == "NONE":
         print("::warning::当前为 NONE 未签名；设备原厂公钥验不过，须关校验或定型签名（真机环节）")
+    elif m_pub and m_pub.group(1) == OEM_PUB_AVB_SHA1:
+        print("::vbmeta::原厂根钥签名（公钥 %s），默认校验链可通过；chain 子分区公钥仍需逐核"
+              % m_pub.group(1))
+    elif args.oem_key:
+        print("::warning::输出公钥 %s 与原厂根钥 %s 不符，请核对私钥"
+              % (m_pub.group(1) if m_pub else "?", OEM_PUB_AVB_SHA1))
     return 0
 
 
