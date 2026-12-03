@@ -22,7 +22,7 @@
 # 用法:
 #   pack_dlkm_img.sh --release <release_dir> --side-list <dlkm_side.txt> \
 #       [--strip-dir <strip-ko-dir>] [--factory-blocklist <modules.blocklist>] \
-#       --out <out_dir> [--avb] [--img-cap <bytes>]
+#       [--factory-etc <etc_dir>] --out <out_dir> [--avb] [--img-cap <bytes>]
 #
 #     --release        #17 release 目录（含 ko/、modules.dep/alias/softdep、
 #                      #                modules.load.vendor_dlkm、System.map）
@@ -54,13 +54,14 @@
 # 降级纪律：avbtool / depmod 缺失只 warning 跳过，不阻断数据镜像产出。
 set -u
 
-REL=""; SIDE=""; STRIP=""; BLK=""; OUT=""; AVB=0; CAP=121085952
+REL=""; SIDE=""; STRIP=""; BLK=""; OUT=""; ETC=""; AVB=0; CAP=121085952
 while [ $# -gt 0 ]; do
   case "$1" in
     --release) REL="$2"; shift 2;;
     --side-list) SIDE="$2"; shift 2;;
     --strip-dir) STRIP="$2"; shift 2;;
     --factory-blocklist) BLK="$2"; shift 2;;
+    --factory-etc) ETC="$2"; shift 2;;
     --out) OUT="$2"; shift 2;;
     --avb) AVB=1; shift;;
     --img-cap) CAP="$2"; shift 2;;
@@ -129,6 +130,20 @@ if [ -n "$BLK" ] && [ -f "$BLK" ]; then
   echo "::dlkm-img::索引 modules.blocklist（原厂参照）"
 else
   echo "::warning::未提供 --factory-blocklist，modules.blocklist 留空" >&2
+fi
+
+# 2a. /etc 元数据目录（原厂 dm-10：build.prop 分区标识属性、NOTICE.xml.gz 占位、
+#     fs_config_dirs/files 空表）。属性不参与 verity 校验，但 init 挂载后会读 ro.* 标识；
+#     由 --factory-etc 指向原厂解包的 etc 目录（参考素材留存打包侧 artifact）；未提供则
+#     降级 warning，staging 不带 /etc（不阻塞镜像产出）。
+#     属主/selinux xattr 由下方 2b/2c 段对整个 staging 递归覆盖。
+ETC_SRC="$ETC"
+if [ -n "$ETC_SRC" ] && [ -d "$ETC_SRC" ]; then
+  mkdir -p "$OUT/stage/etc"
+  cp -f "$ETC_SRC/"* "$OUT/stage/etc/" 2>/dev/null || true
+  echo "::dlkm-img::/etc 元数据 <- $ETC_SRC ($(ls -1 "$OUT/stage/etc" | wc -l) 项)"
+else
+  echo "::warning::未提供 /etc 元数据来源（--factory-etc），staging 不带 /etc" >&2
 fi
 
 # 2b. 属主对齐原厂 root/root（0:0）；非 root 构建环境 chown 失败降级 warning，不阻断
