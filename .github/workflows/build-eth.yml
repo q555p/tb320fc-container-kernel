@@ -1,6 +1,8 @@
-# 路线乙 · GitHub Actions 云编译草案 (未实跑)
-# 与甲路线 build-gki.yml 并存; 首次验证目标: 拉 24.0 四仓, 编出 vmlinux + 全套 ko,
-# 回收 built-modules.list 与本机 380 名单核对, 不产出可刷镜像。
+# 路线乙 · GitHub Actions 云编译 + 打包草案 (未实跑)
+# 与甲路线 build-gki.yml 并存; build job 拉 24.0 四仓编出 vmlinux + 全套 ko 并回收
+# release 子集; package job 在同一次 run 内取编译产物, 打 vendor_dlkm 镜像草案。
+# 首版不产出可刷整组镜像: boot/vendor_boot 换核、主 vbmeta 重组依赖原厂大基线镜像
+# (Release 附件 baseline-1.1.478), 留后续 job / 打包环境注入。
 name: Build TB320FC route-B kernel + vendor modules
 
 on:
@@ -111,3 +113,84 @@ jobs:
         run: |
           echo "路线乙首版只回收 Image / Module.symvers / ko 清单 / .config, 不是可刷镜像。"
           echo "先比对 built-modules.list 与本机 380 ko 名单; ko 齐全后再做 vendor_dlkm.img 与 boot/dtbo 配套。"
+
+  # ---------------------------------------------------------------------------
+  # package: 同 run 取 build 产物, 打 vendor_dlkm 镜像草案 (ext4 + AVB hashtree/FEC)。
+  # 不刷写; 产出仅 artifact 留存。缺原厂大基线镜像, 本 job 不出 boot/vendor_boot/vbmeta。
+  # ---------------------------------------------------------------------------
+  package:
+    runs-on: ubuntu-22.04
+    needs: build
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装打包依赖
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq e2fsprogs attr openssl kmod lz4 zstd python3 \
+            || echo "::warning::部分打包依赖安装失败, 对应步骤降级跳过"
+          df -h
+
+      - name: 准备 avbtool (reference/avbtool.py 由打包物料注入; 包装进 PATH)
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          if [ -f reference/avbtool.py ]; then
+            printf '#!/bin/sh\nexec python3 "%s/reference/avbtool.py" "$@"\n' "$GITHUB_WORKSPACE" \
+              > "$HOME/.local/bin/avbtool"
+            chmod +x "$HOME/.local/bin/avbtool"
+            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+            avbtool version || echo "::warning::avbtool 自检未过"
+          else
+            echo "::warning::reference/avbtool.py 缺失, AVB 段降级 (裸 ext4 仍产出)"
+          fi
+
+      - name: 下载编译产物
+        uses: actions/download-artifact@v4
+        with:
+          name: tb320fc-route-b-kernel-modules
+          path: route-b/out-b/release
+
+      - name: 准备 dlkm side-list (取 release 的 vendor_dlkm load 清单, 去 .ko 后缀)
+        run: |
+          SRC=route-b/out-b/release/modules.load.vendor_dlkm
+          if [ -f "$SRC" ]; then
+            sed -e 's#.*/##' -e 's#\.ko$##' "$SRC" \
+              | grep -v '^#' | grep -v '^$' > route-b/out-b/dlkm_side.txt
+          else
+            echo "::warning::缺 modules.load.vendor_dlkm, side-list 留空, 索引将回退整套"
+            : > route-b/out-b/dlkm_side.txt
+          fi
+          echo "dlkm side-list: $(wc -l < route-b/out-b/dlkm_side.txt) 项"
+
+      - name: 打包 vendor_dlkm 镜像
+        env:
+          REL: route-b/out-b/release
+          SIDE: route-b/out-b/dlkm_side.txt
+          BLK: reference/modules.blocklist
+          OUT: route-b/out-b/package
+        run: |
+          chmod +x route-b/pack/pack_dlkm_img.sh
+          ./route-b/pack/pack_dlkm_img.sh \
+            --release "$REL" \
+            --side-list "$SIDE" \
+            --factory-blocklist "$BLK" \
+            --out "$OUT" \
+            --avb
+
+      - name: 上传打包产物
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tb320fc-route-b-package
+          path: route-b/out-b/package/
+          include-hidden-files: true
+          if-no-files-found: warning
+
+      - name: 打包边界提示
+        run: |
+          echo "本 job 仅出 vendor_dlkm 草案镜像。"
+          echo "待补: 原厂 base vbmeta/boot/vendor_boot/dtbo 大基线镜像 (Release 附件 baseline-1.1.478),"
+          echo "      avbtool.py 打包物料注入 reference/;"
+          echo "      patch-boot.py 换核、pack_vb.py 拼回 vendor_boot、rebuild_vbmeta.py 重组主 vbmeta。"
+          echo "签名: 当前 NONE 未签名; 过校验须原厂私钥或真机关校验 (真机环节用户执行)。"
