@@ -145,28 +145,43 @@ jobs:
             echo "::warning::reference/avbtool.py 缺失, AVB 段降级 (裸 ext4 仍产出)"
           fi
 
+      # download-artifact@v4 对 path 前缀的保留/剥离行为不固定; 落到独立 dl/ 目录,
+      # 下一步用 find 自适应定位 release 根, 不预设相对层级。
       - name: 下载编译产物
         uses: actions/download-artifact@v4
         with:
           name: tb320fc-route-b-kernel-modules
-          path: route-b/out-b/release
+          path: dl
 
-      - name: 准备 dlkm side-list (取 release 的 vendor_dlkm load 清单, 去 .ko 后缀)
+      - name: 定位 release 根并生成 side-list
         run: |
-          SRC=route-b/out-b/release/modules.load.vendor_dlkm
-          if [ -f "$SRC" ]; then
-            sed -e 's#.*/##' -e 's#\.ko$##' "$SRC" \
-              | grep -v '^#' | grep -v '^$' > route-b/out-b/dlkm_side.txt
-          else
-            echo "::warning::缺 modules.load.vendor_dlkm, side-list 留空, 索引将回退整套"
-            : > route-b/out-b/dlkm_side.txt
+          set -e
+          mkdir -p route-b/out-b
+          REL=""
+          for d in $(find dl -type d -name ko); do
+            root=$(dirname "$d")
+            if [ -f "$root/modules.load.vendor_dlkm" ]; then REL="$root"; break; fi
+          done
+          if [ -z "$REL" ]; then
+            echo "::error::未定位到 release 根 (需含 ko/ 与 modules.load.vendor_dlkm)"
+            echo "---- dl/ 目录树 ----"
+            find dl -maxdepth 5 | head -80
+            exit 1
           fi
-          echo "dlkm side-list: $(wc -l < route-b/out-b/dlkm_side.txt) 项"
+          echo "REL=$REL" >> "$GITHUB_ENV"
+          echo "release 根: $REL"
+          echo "---- release 顶层 ----"
+          ls -la "$REL" | head -40
+          SIDE=route-b/out-b/dlkm_side.txt
+          sed -e 's#.*/##' -e 's#\.ko$##' "$REL/modules.load.vendor_dlkm" \
+            | grep -v '^#' | grep -v '^$' > "$SIDE"
+          echo "SIDE=$SIDE" >> "$GITHUB_ENV"
+          echo "dlkm side-list: $(wc -l < "$SIDE") 项"
 
       - name: 打包 vendor_dlkm 镜像
         env:
-          REL: route-b/out-b/release
-          SIDE: route-b/out-b/dlkm_side.txt
+          REL: ${{ env.REL }}
+          SIDE: ${{ env.SIDE }}
           BLK: reference/modules.blocklist
           OUT: route-b/out-b/package
         run: |
@@ -185,7 +200,7 @@ jobs:
           name: tb320fc-route-b-package
           path: route-b/out-b/package/
           include-hidden-files: true
-          if-no-files-found: warning
+          if-no-files-found: warn
 
       - name: 打包边界提示
         run: |
