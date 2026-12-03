@@ -99,13 +99,30 @@ if [ ${#MISSING[@]} -gt 0 ]; then
 fi
 
 # 2. 铺排索引（文件名对齐原厂镜像口径）
-copy_idx() {  # src_name dst_name
-  if [ -f "$REL/$1" ]; then cp -f "$REL/$1" "$STAGE/$2"; echo "::dlkm-img::索引 $2"; fi
-}
-copy_idx modules.dep       modules.dep
-copy_idx modules.alias     modules.alias
-copy_idx modules.softdep    modules.softdep
-copy_idx modules.load.vendor_dlkm modules.load
+#    dep/alias/softdep 经 filter_idx.py 按 dlkm 侧清单过滤：dep 字段归一化到
+#    /vendor/lib/modules，alias/softdep 保持裸名；跨侧依赖（ram 侧基础 ko）不列。
+#    打包机若有 kmod/depmod，优先在 staging 内重新 depmod；此处为兜底过滤。
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if command -v python3 >/dev/null 2>&1 && [ -f "$SCRIPT_DIR/filter_idx.py" ]; then
+  python3 "$SCRIPT_DIR/filter_idx.py" \
+    --release "$REL" --side-list "$SIDE" --out "$STAGE" \
+    --dep-prefix /vendor/lib/modules \
+    || echo "::warning::filter_idx.py 过滤失败，索引回退整套复制" >&2
+fi
+
+# 兜底：filter_idx 未产出时回退整套复制（口径未经侧过滤，仅防缺文件）
+for _pair in "modules.dep" "modules.alias" "modules.softdep"; do
+  if [ ! -f "$STAGE/$_pair" ] && [ -f "$REL/$_pair" ]; then
+    cp -f "$REL/$_pair" "$STAGE/$_pair"
+    echo "::dlkm-img::索引 $_pair（回退整套，未侧过滤）"
+  fi
+done
+
+# load 清单裸名口径（dlkm 档已由 merge_load_lists.py 按侧分流）
+if [ -f "$REL/modules.load.vendor_dlkm" ]; then
+  cp -f "$REL/modules.load.vendor_dlkm" "$STAGE/modules.load"
+  echo "::dlkm-img::索引 modules.load"
+fi
 if [ -n "$BLK" ] && [ -f "$BLK" ]; then
   cp -f "$BLK" "$STAGE/modules.blocklist"
   echo "::dlkm-img::索引 modules.blocklist（原厂参照）"
