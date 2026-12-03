@@ -146,20 +146,25 @@ avbtool 外部 fec 调用：`--print-fec-size <size> --roots <n>`、`--encode --
 
 ## rebuild_vbmeta.py
 
-主 vbmeta descriptor 重组（不签名草案）。重打 vendor_dlkm 后其 hashtree root digest/tree/FEC
-布局改变，主 vbmeta 中 `vendor_dlkm` 条目须同步。复用 avbtool `--include_descriptors_from_image`
-聚合：旧主 vbmeta 带入 boot/dtbo/vendor_boot Hash、odm/vendor Hashtree、Chain、Prop；新打
-`vendor_dlkm_full.img` 同名覆盖 vendor_dlkm 条目。
+主 vbmeta descriptor 重组（不签名草案）。重打 vendor_dlkm（及 boot/vendor_boot/dtbo）后其
+digest/tree/FEC 布局改变，主 vbmeta 中对应条目须同步。复用 avbtool
+`--include_descriptors_from_image` 聚合：旧主 vbmeta 带入未改动分区的 Hash/Hashtree/Chain、
+全部 Prop；新打镜像同名覆盖对应条目。
 
 - 用法：`rebuild_vbmeta.py --base-vbmeta <stock_vbmeta.img> --dlkm-image <vendor_dlkm_full.img>
-  --output <new_vbmeta.img> [--algorithm NONE] [--key <priv>] [--avbtool <path>]`。
-- 前置回读：打印旧→新 vendor_dlkm 的 image_size/tree/fec/root_digest 对照；重组后断言
-  digest 已更新、其余分区条目无丢失。
-- 覆盖范围：只同步 vendor_dlkm。boot/vendor_boot/dtbo 的 Hash 条目随各自镜像重打后另算；
-  odm/vendor 本路线不改，保留旧条目。
+  [--extra-image <new_boot.img> ...] --output <new_vbmeta.img>
+  [--algorithm NONE] [--key <priv>] [--avbtool <path>]`。
+- 前置回读：打印旧→新各分区的 image_size/tree/fec/digest 对照；重组后断言 digest 已更新、
+  其余分区条目无丢失。
+- 覆盖范围：`--dlkm-image` 同步 vendor_dlkm Hashtree；`--extra-image` 可重复传入，同步已重打的
+  boot / vendor_boot / dtbo Hash descriptor。odm / vendor 本路线不改，不传即保留旧条目。
+- **Prop 重复口径**：avbtool 对无 `partition_name` 的 Prop 不去重，include 新镜像会把其 footer
+  内嵌 Prop 一并 extend（本路线 fingerprint/patch 未变，重复值相同，libavb 取首条生效，不影响
+  校验）；脚本回读检测，取值冲突即报错、同值重复仅 warning。定型期若要精简 vbmeta，可先构造
+  descriptor-only 临时镜像再 include。
 - 签名：缺省 NONE 未签名。设备固化原厂 RSA4096 公钥（sha1 `2597c218…`），NONE/testkey 验不过；
   正式定型需原厂私钥（本机无），或解锁 BL 关校验临时引导——真机环节由用户执行。
-- 本地演练（NONE）：旧 vbmeta + 新 dlkm 整卷重组成功，新 digest 落地，其余 7 条目保留。
+- 本地演练（NONE）：旧 vbmeta + 新 dlkm（含 extra boot）重组成功，digest 落地，其余条目保留。
 
 ## audit_undef_syms.py
 
@@ -200,8 +205,9 @@ CI（`build-eth.yml`/`build-eth.sh`）只负责编译并回收 release 子集（
 4. **ramdisk / vendor_boot**：`vb_ramdisk.py` 换 ko/索引 → `pack_vb.py` 拼回 vendor_boot。
 5. **boot**：`patch-boot.py` 换核（模式 A 原地覆盖；新内核更大走模式 B 重建布局）。
 6. **主 vbmeta 重组**：`rebuild_vbmeta.py --base-vbmeta <stock_vbmeta.img>
-   --dlkm-image <新 dlkm 整卷> --output <new_vbmeta.img>`（boot/vendor_boot/dtbo 的 Hash
-   条目待各自镜像重打后一并 include 更新）。
+   --dlkm-image <新 dlkm 整卷> [--extra-image <新 boot.img> --extra-image <新 vendor_boot.img>
+   --extra-image <新 dtbo.img>] --output <new_vbmeta.img>`；各重打镜像的 Hash/Hashtree 条目
+   随之一并 include 覆盖，odm/vendor 保留旧条目。
 7. **签名/校验**：签名路径定型前，vbmeta 出 NONE；真机临时引导用 `--disable-verity
    --disable-verification` 关校验，固化须签名配套（真机环节，用户执行）。
 
