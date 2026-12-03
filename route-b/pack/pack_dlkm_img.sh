@@ -36,7 +36,7 @@
 #
 # 已本地实测对齐（#17 干跑 dumpe2fs 对照原厂 dm-10 superblock）:
 #   - features：关 has_journal/64bit/flex_bg/metadata_csum/resize_inode，开 uninit_bg；
-#     #     signed_directory_hash 为默认 flags；inode 320 / inode size 256；block 4096；reserved 0。
+#     #     signed_directory_hash 为默认 flags；inode 384 / inode size 256；block 4096；reserved 0。
 #   - 属主：staging chown -R 0:0（需 root；非 root 降级 warning，runner 以 root 执行）。
 #   - 唯一 feature 差：shared_blocks（后处理共享块特性，mke2fs 创建阶段不支持；新建 ko
 #     #     独立块，不影响功能；是否需后处理开启留 runner 对照原厂定）。
@@ -48,7 +48,8 @@
 #   - dep 行前缀：dlkm 侧运行时路径 /vendor/lib/modules，与原厂索引字段对齐；
 #   - avbtool 是否随 runner 提供；add_hashtree_footer 产出的 tree/FEC 偏移、
 #     #     digest 与本基线参数逐项复核；
-#   - inode 余量：-N 320 按原厂对齐；若 runner 编出 ko 超过约 315 个需放宽 -N。
+#   - inode 余量：-N 384（276 ko + 索引 + 目录约 284 项，留约 100 余量）；若 ko 继续
+#     增多需再放宽 -N。
 #   - inode 时间戳原厂为 2009-01-01 规范时间；不影响启动，可选对齐。
 #
 # 降级纪律：avbtool / depmod 缺失只 warning 跳过，不阻断数据镜像产出。
@@ -83,10 +84,14 @@ STAGE="$OUT/stage/lib/modules"
 mkdir -p "$STAGE"
 
 # 1. 铺排 dlkm 侧 ko（平铺，无版本子目录）
+#    清单保序去重：同名条目只首次拷贝，重复计入 dup 不重复覆盖；计数报唯一 ko 数。
 declare -a MISSING=()
-copied=0; from_strip=0; from_raw=0
+declare -A SEEN=()
+copied=0; from_strip=0; from_raw=0; dup=0
 while IFS= read -r name; do
   [ -z "$name" ] && continue
+  if [ -n "${SEEN[$name]:-}" ]; then dup=$((dup+1)); continue; fi
+  SEEN[$name]=1
   src=""
   if [ -n "$STRIP" ] && [ -f "$STRIP/$name.ko" ]; then
     src="$STRIP/$name.ko"; from_strip=$((from_strip+1))
@@ -101,7 +106,7 @@ while IFS= read -r name; do
   fi
 done < "$SIDE"
 
-echo "::dlkm-img::铺排 ko=$copied  strip=$from_strip raw=$from_raw  优先=$KO_SRC"
+echo "::dlkm-img::铺排 唯一ko=$copied  strip=$from_strip raw=$from_raw 重复=$dup  优先=$KO_SRC"
 if [ ${#MISSING[@]} -gt 0 ]; then
   echo "::warning::未找到 ko（${#MISSING[@]}）: ${MISSING[*]}" >&2
 fi
@@ -126,10 +131,12 @@ for _pair in "modules.dep" "modules.alias" "modules.softdep"; do
   fi
 done
 
-# load 清单裸名口径（dlkm 档已由 merge_load_lists.py 按侧分流）
+# load 清单裸名口径（dlkm 档已由 merge_load_lists.py 按侧分流）；保序去重同名条目
 if [ -f "$REL/modules.load.vendor_dlkm" ]; then
   cp -f "$REL/modules.load.vendor_dlkm" "$STAGE/modules.load"
-  echo "::dlkm-img::索引 modules.load"
+  awk '!seen[$0]++' "$STAGE/modules.load" > "$STAGE/modules.load.tmp" \
+    && mv -f "$STAGE/modules.load.tmp" "$STAGE/modules.load"
+  echo "::dlkm-img::索引 modules.load（去重后 $(wc -l < "$STAGE/modules.load") 行）"
 fi
 if [ -n "$BLK" ] && [ -f "$BLK" ]; then
   cp -f "$BLK" "$STAGE/modules.blocklist"
@@ -210,9 +217,9 @@ fi
 rm -f "$IMG"
 # feature 对齐原厂 dm-10 superblock：
 #   关 has_journal/64bit/flex_bg/metadata_csum/resize_inode；开 uninit_bg；
-#   signed_directory_hash 为默认 flags（已对齐）；-m 0 保留块为 0；-N 320 inode。
+#   signed_directory_hash 为默认 flags（已对齐）；-m 0 保留块为 0；-N 384 inode。
 #   shared_blocks 为后处理共享块特性，mke2fs 创建阶段不支持开启（新建 ko 独立块，不影响功能）。
-mke2fs -t ext4 -b "$BLOCK" -m 0 -N 320 \
+mke2fs -t ext4 -b "$BLOCK" -m 0 -N 384 \
   -O ^has_journal,^64bit,^flex_bg,^metadata_csum,^resize_inode,uninit_bg \
   -L vendor_dlkm -d "$OUT/stage" -F "$IMG" "$blocks" >/dev/null 2>&1 \
   || { echo "::error::mke2fs 失败" >&2; exit 1; }
