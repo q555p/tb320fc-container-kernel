@@ -37,13 +37,14 @@
 # 已本地实测对齐（#17 干跑 dumpe2fs 对照原厂 dm-10 superblock）:
 #   - features：关 has_journal/64bit/flex_bg/metadata_csum/resize_inode，开 uninit_bg；
 #     #     signed_directory_hash 为默认 flags；inode 320 / inode size 256；block 4096；reserved 0。
-#   - 属主：staging chown -R 0:0（本地非 root 降级 warning，runner 以 root 执行）。
+#   - 属主：staging chown -R 0:0（需 root；非 root 降级 warning，runner 以 root 执行）。
 #   - 唯一 feature 差：shared_blocks（后处理共享块特性，mke2fs 创建阶段不支持；新建 ko
 #     #     独立块，不影响功能；是否需后处理开启留 runner 对照原厂定）。
 #
 # 待 runner 实跑确认:
-#   - SELinux xattr（vendor_file:s0）：mke2fs -d 不设 security xattr，需 setfattr 对齐，
-#     #     或确认 init 挂载后上下文按 fstab/file_contexts 恢复；
+#   - SELinux xattr（vendor_file:s0）：mke2fs -d 不设 security xattr；优先 setfattr，
+#     #     缺 attr 包时 Python os.setxattr 兜底（均需 root），或确认 init 挂载后上下文按
+#     #     fstab/file_contexts 恢复；
 #   - dep 行前缀：dlkm 侧运行时路径 /vendor/lib/modules，与原厂索引字段对齐；
 #   - avbtool 是否随 runner 提供；add_hashtree_footer 产出的 tree/FEC 偏移、
 #     #     digest 与本基线参数逐项复核；
@@ -137,15 +138,32 @@ if command -v chown >/dev/null 2>&1; then
 fi
 
 # 2c. SELinux xattr 对齐原厂：security.selinux = u:object_r:vendor_file:s0（ko 与目录同标签，
-#     原值 26 B 含结尾 NUL）。security.* xattr 需 CAP_SYS_ADMIN，非 root 降级 warning。
+#     原值 26 B 含结尾 NUL）。security.* xattr 需 root/CAP_SYS_ADMIN；优先 setfattr，
+#     缺 attr 包时用 Python os.setxattr 兜底；均失败则降级 warning，可由 init restorecon 恢复。
 SELINUX_LABEL="u:object_r:vendor_file:s0"
 if command -v setfattr >/dev/null 2>&1; then
   find "$OUT/stage" -depth -print0 | while IFS= read -r -d '' p; do
     setfattr -n security.selinux -v "$SELINUX_LABEL" "$p" 2>/dev/null
   done \
   || echo "::warning::setfattr selinux 失败（需 root/CAP_SYS_ADMIN），runner 以 root 重跑或由 init 上下文恢复" >&2
+elif command -v python3 >/dev/null 2>&1; then
+  LABEL="$SELINUX_LABEL" OUT_STAGE="$OUT/stage" python3 - <<'PY' || \
+    echo "::warning::python setxattr selinux 失败（需 root/CAP_SYS_ADMIN），runner 以 root 重跑或由 init 上下文恢复" >&2
+import os, sys
+label = os.environ['LABEL'].encode() + b'\0'
+root = os.environ['OUT_STAGE']
+failed = False
+for dirpath, dirnames, filenames in os.walk(root, topdown=False):
+    for p in [dirpath] + [os.path.join(dirpath, f) for f in filenames]:
+        try:
+            os.setxattr(p, 'security.selinux', label)
+        except OSError:
+            failed = True
+if failed:
+    sys.stderr.write('::warning::部分路径 setxattr 失败（需 root/CAP_SYS_ADMIN）\n')
+PY
 else
-  echo "::warning::setfattr 不可用，SELinux xattr 留 runner/init 处理" >&2
+  echo "::warning::setfattr/python 均不可用，SELinux xattr 留 runner/init 处理" >&2
 fi
 
 # 3. 容量闸门（块占用，4K 对齐）
