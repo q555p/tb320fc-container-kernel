@@ -220,6 +220,105 @@ jobs:
       - name: 打包边界提示
         run: |
           echo "本 job 仅出 vendor_dlkm 草案镜像。"
-          echo "待补: 原厂 base vbmeta/boot/vendor_boot/dtbo 大基线镜像 (Release 附件 baseline-1.1.478),"
-          echo "      patch-boot.py 换核、pack_vb.py 拼回 vendor_boot、rebuild_vbmeta.py 重组主 vbmeta。"
+          echo "上半重组 (换核 boot / 聚合 vbmeta) 见 reassemble job。"
           echo "签名: 当前 NONE 未签名; 过校验须原厂私钥或真机关校验 (真机环节用户执行)。"
+
+  # ---------------------------------------------------------------------------
+  # reassemble: 上半重组草案 —— 换核 boot + 重算 boot Hash footer + 聚合主 vbmeta (NONE)。
+  # 依赖 build 的新 Image 与 package 的 vendor_dlkm_full.img; 基线镜像取自 Release 附件。
+  # 本切片不换 ramdisk/dtbo, 不出签名; 原厂根钥重签留本地打包机, 私钥不进 CI/Secret。
+  # ---------------------------------------------------------------------------
+  reassemble:
+    runs-on: ubuntu-22.04
+    needs: [build, package]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装重组依赖
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq e2fsprogs openssl lz4 python3 \
+            || echo "::warning::部分依赖安装失败, 对应步骤降级"
+          df -h
+
+      - name: 准备 avbtool
+        run: |
+          set -e
+          mkdir -p "$HOME/.local/bin" reference
+          AVBTOOL_URL="https://raw.githubusercontent.com/LineageOS/android_external_avb/master/avbtool.py"
+          AVBTOOL_SHA="aa080bb3dd613cbbcaea410a8cff62225811fc79a4af05613a63ec3acec7ab92"
+          # 优先仓内已留存副本; sha 不符或缺失再从 mirror 拉取对拍, 不静默换版。
+          if [ -f reference/avbtool.py ] && \
+             [ "$(sha256sum reference/avbtool.py | awk '{print $1}')" = "$AVBTOOL_SHA" ]; then
+            cp -f reference/avbtool.py /tmp/avbtool.py
+          else
+            curl -fsSL "$AVBTOOL_URL" -o /tmp/avbtool.py \
+              || { echo "::error::avbtool 下载失败"; exit 1; }
+            [ "$(sha256sum /tmp/avbtool.py | awk '{print $1}')" = "$AVBTOOL_SHA" ] \
+              || { echo "::error::avbtool sha256 不符 (期望 $AVBTOOL_SHA)"; exit 1; }
+          fi
+          printf '#!/bin/sh\nexec python3 /tmp/avbtool.py "$@"\n' > "$HOME/.local/bin/avbtool"
+          chmod +x "$HOME/.local/bin/avbtool"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          avbtool version
+
+      - name: 下载编译产物 (Image)
+        uses: actions/download-artifact@v4
+        with:
+          name: tb320fc-route-b-kernel-modules
+          path: dl-modules
+
+      - name: 下载 dlkm 整卷产物
+        uses: actions/download-artifact@v4
+        with:
+          name: tb320fc-route-b-package
+          path: dl-pkg
+
+      - name: 拉取原厂基线镜像
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          mkdir -p baseline
+          URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/baseline-1.1.478/tb320fc-baseline-1.1.478.tar.gz"
+          curl -fsSL -H "Authorization: Bearer $GH_TOKEN" "$URL" -o baseline.tar.gz
+          EXPECT="ffbacd7c91024e649834d5789faa1bf2932a13a999eb70fd0f2b8a47a57a3c0f"
+          GOT="$(sha256sum baseline.tar.gz | awk '{print $1}')"
+          [ "$GOT" = "$EXPECT" ] || { echo "::error::基线包 sha256 不符: $GOT"; exit 1; }
+          tar xzf baseline.tar.gz -C baseline
+          BASE="$(find baseline -type d -name 'baseline-1.1.478')"
+          echo "BASE=$BASE" >> "$GITHUB_ENV"
+          echo "基线目录: $BASE"
+          ls -la "$BASE"
+
+      - name: 定位物料并重组上半镜像
+        run: |
+          set -e
+          KIMG="$(find dl-modules -type f -name Image | head -1)"
+          DLKM="$(find dl-pkg -type f -name vendor_dlkm_full.img | head -1)"
+          [ -n "$KIMG" ] || { echo "::error::未定位到新 Image"; exit 1; }
+          [ -n "$DLKM" ] || { echo "::error::未定位到 vendor_dlkm_full.img"; exit 1; }
+          echo "KIMG=$KIMG"
+          echo "DLKM=$DLKM"
+          chmod +x route-b/pack/reassemble.sh
+          ./route-b/pack/reassemble.sh \
+            --kernel "$KIMG" --dlkm-img "$DLKM" \
+            --baseline "$BASE" --out route-b/out-b/reassemble \
+            --avbtool avbtool --algorithm NONE
+
+      - name: 上传上半草案产物
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tb320fc-route-b-reassemble
+          path: route-b/out-b/reassemble/
+          include-hidden-files: true
+          if-no-files-found: warn
+
+      - name: 重组边界提示
+        run: |
+          echo "本 job 出未签名草案: boot.img (换核+重算 footer) / vbmeta.img (聚合 descriptor, NONE)。"
+          echo "vendor_boot/dtbo 沿用原厂; 本切片未换 ramdisk/dtbo。"
+          echo "定型: 本地打包机用原厂根钥私钥跑 rebuild_vbmeta.py --oem-key 重签; 私钥不进 CI/Secret。"
+          echo "真机临时引导/刷机属物理操作, 由用户本人执行。"
