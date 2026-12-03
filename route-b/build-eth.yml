@@ -132,7 +132,7 @@ jobs:
             || echo "::warning::部分打包依赖安装失败, 对应步骤降级跳过"
           df -h
 
-      - name: 准备 avbtool (仓内纯 Python 脚本包装进 PATH)
+      - name: 准备 avbtool (reference/avbtool.py 由打包物料注入; 包装进 PATH)
         run: |
           mkdir -p "$HOME/.local/bin"
           if [ -f reference/avbtool.py ]; then
@@ -142,7 +142,7 @@ jobs:
             echo "$HOME/.local/bin" >> "$GITHUB_PATH"
             avbtool version || echo "::warning::avbtool 自检未过"
           else
-            echo "::warning::reference/avbtool.py 缺失, AVB 段将降级"
+            echo "::warning::reference/avbtool.py 缺失, AVB 段降级 (裸 ext4 仍产出)"
           fi
 
       - name: 下载编译产物
@@ -151,17 +151,17 @@ jobs:
           name: tb320fc-route-b-kernel-modules
           path: route-b/out-b/release
 
-      - name: 生成双侧 side-list (从 ko_split.json)
+      - name: 准备 dlkm side-list (取 release 的 vendor_dlkm load 清单, 去 .ko 后缀)
         run: |
-          python3 - <<'PY'
-          import json, os
-          d = json.load(open('reference/ko_split.json'))
-          os.makedirs('route-b/out-b', exist_ok=True)
-          for side in ('dlkm_side', 'ram_side'):
-              with open('route-b/out-b/%s.txt' % side, 'w') as f:
-                  f.write('\n'.join(d[side]) + '\n')
-              print(side, len(d[side]))
-          PY
+          SRC=route-b/out-b/release/modules.load.vendor_dlkm
+          if [ -f "$SRC" ]; then
+            sed -e 's#.*/##' -e 's#\.ko$##' "$SRC" \
+              | grep -v '^#' | grep -v '^$' > route-b/out-b/dlkm_side.txt
+          else
+            echo "::warning::缺 modules.load.vendor_dlkm, side-list 留空, 索引将回退整套"
+            : > route-b/out-b/dlkm_side.txt
+          fi
+          echo "dlkm side-list: $(wc -l < route-b/out-b/dlkm_side.txt) 项"
 
       - name: 打包 vendor_dlkm 镜像
         env:
@@ -191,5 +191,6 @@ jobs:
         run: |
           echo "本 job 仅出 vendor_dlkm 草案镜像。"
           echo "待补: 原厂 base vbmeta/boot/vendor_boot/dtbo 大基线镜像 (release 附件/手工注入),"
+          echo "      avbtool.py 打包物料注入 reference/;"
           echo "      patch-boot.py 换核、pack_vb.py 拼回 vendor_boot、rebuild_vbmeta.py 重组主 vbmeta。"
           echo "签名: 当前 NONE 未签名; 过校验须原厂私钥或真机关校验 (真机环节用户执行)。"
