@@ -182,6 +182,7 @@ jobs:
         env:
           REL: ${{ env.REL }}
           SIDE: ${{ env.SIDE }}
+          STRIP: ${{ env.REL }}/strip-ko
           BLK: reference/modules.blocklist
           OUT: route-b/out-b/package
         run: |
@@ -189,6 +190,7 @@ jobs:
           ./route-b/pack/pack_dlkm_img.sh \
             --release "$REL" \
             --side-list "$SIDE" \
+            --strip-dir "$STRIP" \
             --factory-blocklist "$BLK" \
             --out "$OUT" \
             --avb
