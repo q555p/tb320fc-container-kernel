@@ -200,7 +200,8 @@ echo "::dlkm-img::ext4 数据镜像 -> $IMG ($(stat -c%s "$IMG") B)"
 # 5. AVB hashtree/FEC 重建（可选；runner 带 avbtool）
 #    注意：add_hashtree_footer 就地改写 --image，无 --output 参数；先复制裸 ext4 到
 #    FULL 再就地追加，保留 IMG 为裸数据镜像。哈希算法用 --hash_algorithm（--algorithm
-#    是签名算法，不传 --key 即 NONE）。FEC 依赖外部 fec 二进制，缺失时降级不生成 FEC。
+#    是签名算法，不传 --key 即 NONE）。FEC 调外部 fec：优先系统 fec，缺省回退同目录
+#    fec_compat.py 纯 Python 垫片；再缺才降级 --do_not_generate_fec 不生成 FEC。
 if [ "$AVB" -eq 1 ]; then
   FULL="$OUT/vendor_dlkm_full.img"
   if ! command -v avbtool >/dev/null 2>&1; then
@@ -210,10 +211,18 @@ if [ "$AVB" -eq 1 ]; then
     cp -f "$IMG" "$FULL"
     FEC_ARGS=()
     if command -v fec >/dev/null 2>&1; then
-      FEC_ARGS=(--fec-num-roots 2)
+      FEC_ARGS=(--fec_num_roots 2)
+    elif [ -f "$SCRIPT_DIR/fec_compat.py" ]; then
+      # 回退：同目录纯 Python 兼容 fec 垫片，包装成 avbtool 期望的 `fec` 命令名进 PATH
+      FEKDIR=$(mktemp -d)
+      printf '#!/bin/sh\nexec python3 "%s/fec_compat.py" "$@"\n' "$SCRIPT_DIR" > "$FEKDIR/fec"
+      chmod +x "$FEKDIR/fec"
+      export PATH="$FEKDIR:$PATH"
+      FEC_ARGS=(--fec_num_roots 2)
+      echo "::dlkm-img::使用 fec_compat.py 垫片生成 FEC(roots=2)；编码兼容性待真机验" >&2
     else
       FEC_ARGS=(--do_not_generate_fec)
-      echo "::warning::fec 二进制缺失，本次不生成 FEC；完整 FEC(roots=2) 待 runner 装 fec" >&2
+      echo "::warning::fec 二进制与垫片均缺失，本次不生成 FEC；完整 FEC(roots=2) 待 runner 装 fec" >&2
     fi
     avbtool add_hashtree_footer \
       --image "$FULL" \
