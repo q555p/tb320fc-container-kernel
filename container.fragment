@@ -1,4 +1,4 @@
-# TB320FC 容器支持 GKI fragment —— v4 修正版
+# TB320FC 容器支持 GKI fragment —— v5（补 SQUASHFS；附容器缺口取舍注释）
 # 目标 KMI: android12-5.10 (gen 9), 4KiB pages, aarch64
 # 基线: 原厂 boot.img 内嵌 ikconfig（5.10.233-android12-9-g9d81188ebb2f-ab178）
 # 原则: 只开编译期开关, 不改结构体/不导出新符号, 保持 KMI (kABI) 不变, vendor_dlkm 原厂模块照常加载
@@ -64,11 +64,27 @@ CONFIG_EXT4_FS=y
 CONFIG_EXT4_FS_POSIX_ACL=y
 CONFIG_EXT4_FS_SECURITY=y
 CONFIG_BLK_DEV_LOOP=y
+# 只读镜像层（发行版/rootfs 常以 squashfs 分发）；zlib 解压依赖 ZLIB_INFLATE 基线已 y。
+# 仅开主项，压缩子项交 olddefconfig 默认 single-thread + zlib，不展开 lz4/xz/zstd。
+CONFIG_SQUASHFS=y
 # 风险标注: DEVTMPFS 用于满足 DroidSpaces 检查; 若开机后 /dev 节点异常, 先单独关闭此项复测
 CONFIG_DEVTMPFS=y
 CONFIG_TMPFS=y
 CONFIG_TMPFS_POSIX_ACL=y
 CONFIG_UNIX98_PTYS=y
+
+# ---- 容器网络/存储缺口取舍（2026-12-03 对照 #18 .config 与 5.10 Kconfig 核定）----
+# 已满足：VETH/BRIDGE/BRIDGE_NETFILTER/TUN/iptables/NF_NAT/MASQUERADE/conntrack/BPF；
+#   namespaces(UTS/IPC/PID/NET/USER)、cgroup、overlay/fuse/ext4/f2fs/erofs/loop、seccomp/userns。
+# 暂不开（二期候选，注明触发条件）:
+#   CONFIG_MACVLAN / CONFIG_IPVLAN：veth+bridge NAT 已够；仅当 wlan0 无法加入 bridge、
+#     需从无线接口派生独立 MAC/L3 容器接口时再补（tristate 无重依赖，=y 内置即可）。
+#   CONFIG_DM_THIN_PROVISIONING：仅 docker thinpool 存储池用；LXC 目录后端不需要，且会
+#     select DM_PERSISTENT_DATA/DM_BIO_PRISON 拉大内核实，首验不开。
+#   CONFIG_NETFILTER nftables：legacy iptables/xtables 已满足 NAT 与过滤，nft 独立族面大，不开。
+#   CONFIG_PROC_CHILDREN：default n，非 runc/libcontainer 硬依赖（可遍历 /proc 兜底）。
+# 不可配：CONFIG_FHANDLE 在 5.10 已移除该 Kconfig 符号（fhandle 支持由代码内置），.config
+#   中 "# CONFIG_FHANDLE is not set" 为 olddefconfig 对未知符号的残留显示，无需处理。
 
 # ---- 内核可观测 / 模块 (KernelSU 依赖) ----
 CONFIG_MODULES=y
