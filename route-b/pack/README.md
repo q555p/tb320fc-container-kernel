@@ -95,6 +95,17 @@ load 清单合并（打包机侧工具，`merge_load_lists.py --release <dir> --
 - **定位打包机侧**：原厂索引（rom_config/、dlkm-index/）当前在本地 artifact，不绑进可编译树；CI 收集段仍只复制社区设备树清单。
 - #17 干跑：first_stage 无追加；recovery 补 smsc/smsc95xx/nt36523-spi 全覆盖原厂；dlkm 补同 3 个，跳过 mmrm_test_module、qca_cld3_kiwi。
 
+## filter_idx.py
+
+模块索引按侧过滤与前缀归一化（depmod 不可用时的兜底）。
+`filter_idx.py --release <dir> --side-list <side.txt> --out <stage_dir> [--dep-prefix /vendor/lib/modules]`。
+- dep：主条目 ∈ side 才保留；依赖项仅留同侧 ko，字段归一化到 `/vendor/lib/modules/`；跨侧依赖
+  （ramdisk 基础 ko / built-in）按原厂口径不列本侧 dep。
+- alias/softdep：按所属侧过滤，保持裸名（原厂口径）；注释行/空行透传。
+- 双侧 dep 已核验自洽：dlkm 引用全在 `/vendor/lib/modules`、ram 全在 `/lib/modules`，无跨侧；
+  打包机有 kmod 时优先在 staging 内重新 depmod，本脚本不替代 depmod 的依赖拓扑计算。
+- r18 产物 + 279 侧清单干跑：dep 279 / alias 452 / softdep 15。
+
 ## pack_dlkm_img.sh
 
 vendor_dlkm.img 重打模块草案（P1）。把 dlkm 侧 ko + 索引按原厂 ext4 布局铺排，打数据镜像；
@@ -103,6 +114,8 @@ vendor_dlkm.img 重打模块草案（P1）。把 dlkm 侧 ko + 索引按原厂 e
   [--factory-blocklist <file>] --out <dir> [--avb] [--img-cap <bytes>]`。
 - 布局对齐原厂 dm-5 实体：`/lib/modules/` 平铺 ko + `modules.dep/alias/load/softdep/blocklist`，
   无 `<release>` 版本子目录；ext4 4K 块、卷名 vendor_dlkm、`-m 0`、`^has_journal`（原厂无日志）。
+- dep/alias/softdep 由 `filter_idx.py` 按 side-list 过滤生成（dep 归一化 `/vendor/lib/modules`，
+  alias/softdep 裸名）；load 复制 `modules.load.vendor_dlkm`；blocklist 取 `--factory-blocklist`。
 - 容量闸门：stage 4K 对齐后 ≤ 数据区 121,085,952 B；超界退出 2，需 lpunpack/lpmake 扩 super。
 - AVB 基线（实体解出）：sha256、block 4096、fec_roots=2；salt 重建时新生成，不复用原厂 digest。
 - #17 干跑：279 ko + 5 索引入镜像，stage 66.7 MiB、ext4 75.1 MiB，远低于整卷 117.4 MiB。
