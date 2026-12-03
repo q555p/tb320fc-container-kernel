@@ -20,9 +20,9 @@ fec_compat.py — AVB/dm-verity FEC 兼容编码器（路线乙打包垫片）
     60 字节 fec_header（与 AOSP io.h struct fec_header 对齐，avbtool 按
     FEC_FOOTER_FORMAT='<LLLLLQ32s' 回读），头部另存一份副本，中间填 0。
 
-注意：FEC 仅用于坏块纠错，不参与 verity 完整性判定。本编码器未在本地解码侧
-回读对拍，与设备内核 dm-verity-fec 的纠错兼容性须真机/解码回环确认；首验可
-走 --do_not_generate_fec（roots=0）降级路径，不依赖本垫片。
+注意：FEC 仅用于坏块纠错，不参与 verity 完整性判定。编码侧代数自洽已由 `--selftest`
+校验（syndrome 全 0 / 错码可检出 / footer 回读自洽）；纠错解码由设备内核 dm-verity-fec
+完成，解码兼容性须真机回环确认；首验可走 --do_not_generate_fec（roots=0）降级路径。
 """
 
 import argparse
@@ -165,6 +165,83 @@ def encode_image(inp, roots):
     return bytes(fec) + bytes(footer)
 
 
+def _gfmul(rs, a, b):
+    if a == 0 or b == 0:
+        return 0
+    return rs.alpha_to[(rs.index_of[a] + rs.index_of[b]) % rs.nn]
+
+
+def _syndrome(rs, word):
+    """合法 RS 码字在生成多项式根 alpha^(fcr+prim*i) 处求值应为 0。"""
+    out = []
+    for i in range(rs.nroots):
+        root = rs.alpha_to[(rs.fcr + rs.prim * i) % rs.nn]
+        val = 0
+        for k in range(rs.nn):
+            val = _gfmul(rs, val, root) ^ word[k]
+        out.append(val)
+    return out
+
+
+def _selftest():
+    """本地数学自洽自检（不依赖真机/外部 fec）：
+    - GF(256) 本原双射；
+    - 各 roots 随机编码码字 syndrome 全 0（编码为合法 RS 系统码）；
+    - 注入单符号错码 syndrome 非零（可检出）；
+    - 整卷编码 footer magic/roots/fec_size/inp_size/hash 回读自洽、体积公式对齐。
+    注：此处只验证编码侧代数自洽；纠错解码由设备内核 dm-verity-fec 完成，
+    解码兼容性仍须真机回环确认。
+    """
+    import random
+    rnd = random.Random(20261203)
+
+    # GF 双射
+    for roots in (2,):
+        rs = RSCodec(roots)
+        assert len(set(rs.alpha_to[:rs.nn])) == rs.nn, "alpha_to 非双射"
+
+    # syndrome 全 0 + 错码可检出
+    for roots in (1, 2, 3, 4, 6, 8):
+        rs = RSCodec(roots)
+        for _ in range(120):
+            data = bytes(rnd.randrange(256) for _ in range(rs.rs_n))
+            word = bytes(data) + rs.encode(data)
+            assert len(word) == rs.nn
+            if any(s != 0 for s in _syndrome(rs, word)):
+                raise AssertionError("roots=%d 编码码字 syndrome 非零" % roots)
+        # 注入错码应被检出
+        data = bytes(rnd.randrange(256) for _ in range(rs.rs_n))
+        word = bytearray(bytes(data) + rs.encode(data))
+        word[100] ^= 0xFF
+        if all(s == 0 for s in _syndrome(rs, bytes(word))):
+            raise AssertionError("roots=%d 注入错码未检出" % roots)
+
+    # 整卷 footer 回读 + 体积公式
+    for roots in (2,):
+        rs = RSCodec(roots)
+        inp = bytes(rnd.randrange(256) for _ in range(4 * FEC_BLOCKSIZE))
+        blob = encode_image(inp, roots)
+        expect = fec_ecc_get_size(len(inp), roots)
+        assert len(blob) == expect, (len(blob), expect)
+        fec_part = blob[:-FEC_BLOCKSIZE]
+        footer = blob[-FEC_BLOCKSIZE:]
+        hdr = footer[:FEC_HEADER_SIZE]
+        magic, version, size, hroots, fec_size, inp_size, digest = struct.unpack(
+            FEC_HEADER_FORMAT, hdr)
+        assert magic == FEC_MAGIC
+        assert version == FEC_VERSION
+        assert size == FEC_HEADER_SIZE
+        assert hroots == roots
+        assert inp_size == len(inp)
+        assert fec_size == len(fec_part)
+        assert digest == hashlib.sha256(fec_part).digest()
+        # 末尾副本一致
+        assert footer[FEC_BLOCKSIZE - FEC_HEADER_SIZE:] == hdr
+
+    print("fec_compat selftest OK: GF 双射 / syndrome 全 0 / 错码可检出 / footer 回读自洽")
+    return 0
+
+
 def cmd_print_size(args):
     size = fec_ecc_get_size(args.print_fec_size, args.roots)
     print("%d" % size)
@@ -186,6 +263,8 @@ def main(argv):
     ap.add_argument("--encode", "-e", action="store_true")
     ap.add_argument("--print-fec-size", "-s", type=int, default=None,
                     dest="print_fec_size")
+    ap.add_argument("--selftest", action="store_true",
+                    help="run local math self-check and exit")
     ap.add_argument("input", nargs="?")
     ap.add_argument("output", nargs="?")
     args = ap.parse_args(argv)
@@ -194,6 +273,8 @@ def main(argv):
         print("invalid roots", file=sys.stderr)
         return 1
 
+    if args.selftest:
+        return _selftest()
     if args.print_fec_size is not None:
         return cmd_print_size(args)
     if args.input and args.output:
