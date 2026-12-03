@@ -1,7 +1,8 @@
 # 路线乙打包工具（route-b/pack）
 
 > 状态：ramdisk cpio/lz4 闭环、整镜像段拼回（`pack_vb.py`）、depmod/strip/merge 草案、
-> vendor_dlkm ext4 重打草案均已本地跑通；AVB 树/FEC 重建与主 vbmeta 回写待 runner/真机。
+> vendor_dlkm ext4 重打、FEC 兼容垫片（`fec_compat.py`）、主 vbmeta descriptor 重组
+> （`rebuild_vbmeta.py`）均已本地干跑/演练通过；AVB 签名定型与真机首验待 runner/用户。
 > 本目录所有工具只做解包/打包演练，不执行任何刷写。
 
 ## vb_ramdisk.py
@@ -111,7 +112,10 @@ load 清单合并（打包机侧工具，`merge_load_lists.py --release <dir> --
 vendor_dlkm.img 重打模块草案（P1）。把 dlkm 侧 ko + 索引按原厂 ext4 布局铺排，打数据镜像；
 `--avb` 时调 avbtool 追加 hashtree/FEC/footer。
 - 用法：`pack_dlkm_img.sh --release <dir> --side-list <dlkm_side.txt> [--strip-dir <dir>]
-  [--factory-blocklist <file>] --out <dir> [--avb] [--img-cap <bytes>]`。
+  [--factory-blocklist <file>] [--factory-etc <etc_dir>] --out <dir> [--avb] [--img-cap <bytes>]`。
+- `/etc` 元数据：`--factory-etc` 指向原厂解包的 etc 目录（build.prop / NOTICE.xml.gz /
+  fs_config_dirs / fs_config_files）；属主/selinux 随 staging 递归覆盖。素材留存打包侧
+  artifact，不入仓；未提供时降级 warning，staging 不带 /etc（不阻断镜像产出）。
 - 布局对齐原厂 dm-5 实体：`/lib/modules/` 平铺 ko + `modules.dep/alias/load/softdep/blocklist`，
   无 `<release>` 版本子目录；ext4 4K 块、卷名 vendor_dlkm、`-m 0`、`^has_journal`（原厂无日志）。
 - dep/alias/softdep 由 `filter_idx.py` 按 side-list 过滤生成（dep 归一化 `/vendor/lib/modules`，
@@ -125,6 +129,38 @@ vendor_dlkm.img 重打模块草案（P1）。把 dlkm 侧 ko + 索引按原厂 e
 - runner 待验证：属主 root/root（chown 段本地非 root 降级）、vendor_file:s0 xattr、
   dep 前缀 `/vendor/lib/modules`、avbtool 复核 descriptor。
 
+## fec_compat.py
+
+AVB/dm-verity FEC 纯 Python 兼容编码器（垫片）。官方 `fec` 二进制依赖 Android 专有库在
+打包环境凑不齐，本垫片复刻 RS(255,255-roots) 编码、4096 块交错与 footer 格式，接口对齐
+avbtool 外部 fec 调用：`--print-fec-size <size> --roots <n>`、`--encode --roots <n> <in> <out>`。
+
+- 参数：GF(256) poly 0x11d、fcr 0、prim 1；RS(255,255-roots)；块 4096；roots 默认 2。
+- footer：magic `0xFECFECFE`、`<LLLLLQ32s>` header 60 B，头尾各一份副本，SHA256(fec 数据)。
+- 自检：`python3 fec_compat.py --selftest` —— GF 双射、各 roots 随机码字 syndrome 全 0、
+  注入错码可检出、footer 字段回读自洽。
+- 打包脚本接入：优先系统 `fec`，缺省回退同目录本垫片（mktemp 包装成 `fec` 命令进 PATH），
+  再缺才 `--do_not_generate_fec` 降级。
+- 遗留：解码侧纠错未做本地回环，与内核 dm-verity-fec 的纠错兼容性须真机验；FEC 仅冗余，
+  不参与 verity 完整性判定，不阻塞启动判定。
+
+## rebuild_vbmeta.py
+
+主 vbmeta descriptor 重组（不签名草案）。重打 vendor_dlkm 后其 hashtree root digest/tree/FEC
+布局改变，主 vbmeta 中 `vendor_dlkm` 条目须同步。复用 avbtool `--include_descriptors_from_image`
+聚合：旧主 vbmeta 带入 boot/dtbo/vendor_boot Hash、odm/vendor Hashtree、Chain、Prop；新打
+`vendor_dlkm_full.img` 同名覆盖 vendor_dlkm 条目。
+
+- 用法：`rebuild_vbmeta.py --base-vbmeta <stock_vbmeta.img> --dlkm-image <vendor_dlkm_full.img>
+  --output <new_vbmeta.img> [--algorithm NONE] [--key <priv>] [--avbtool <path>]`。
+- 前置回读：打印旧→新 vendor_dlkm 的 image_size/tree/fec/root_digest 对照；重组后断言
+  digest 已更新、其余分区条目无丢失。
+- 覆盖范围：只同步 vendor_dlkm。boot/vendor_boot/dtbo 的 Hash 条目随各自镜像重打后另算；
+  odm/vendor 本路线不改，保留旧条目。
+- 签名：缺省 NONE 未签名。设备固化原厂 RSA4096 公钥（sha1 `2597c218…`），NONE/testkey 验不过；
+  正式定型需原厂私钥（本机无），或解锁 BL 关校验临时引导——真机环节由用户执行。
+- 本地演练（NONE）：旧 vbmeta + 新 dlkm 整卷重组成功，新 digest 落地，其余 7 条目保留。
+
 ## audit_undef_syms.py
 
 全量 ko 未定义符号悬空静态核查。遍历 `release/ko/*.ko`，取 `.symtab` 的 SHN_UNDEF 符号为需求，
@@ -136,10 +172,44 @@ vendor_dlkm.img 重打模块草案（P1）。把 dlkm 侧 ko + 索引按原厂 e
 - **口径注意**：r16 回收的 `Module.symvers` 未并入 external ko 导出，不能当整套白名单；本脚本不依赖它，仅作旁证打印。
 - 局限：只判符号名是否存在，不校 CRC/vermagic；跨 ko 是否允许引用以 EXPORT_SYMBOL 为准（已按 ksymtab 收紧）。
 
+## 打包机依赖与执行顺序
+
+CI（`build-eth.yml`/`build-eth.sh`）只负责编译并回收 release 子集（Image/ko/符号/`.config`/
+索引/audit），不打镜像；下列工具在打包机侧另跑。
+
+### 打包机依赖
+
+| 依赖 | 用途 | 缺失兜底 |
+|---|---|---|
+| `e2fsprogs`（mke2fs/debugfs/e2fsck 1.46.5） | 打 ext4 vendor_dlkm 镜像 | 无替代，必须装 |
+| `avbtool` | hashtree/FEC footer、vbmeta 重组 | 可用仓内回收的 `tools/avbtool.py`（python3 调）；打包脚本 `--avbtool` 指定路径 |
+| `kmod`（depmod/modinfo） | 真实依赖拓扑重算 | 缺则 `filter_idx.py` 兜底（跨侧剥除为简化口径） |
+| `openssl` | FEC salt 生成 | 缺则脚本回退全 0 salt |
+| `attr`（setfattr） | SELinux xattr | 缺则 Python `os.setxattr` 兜底（需 root/CAP_SYS_ADMIN） |
+| `fec`（系统二进制） | FEC 编码 | 缺则 `fec_compat.py` 垫片；再缺 `--do_not_generate_fec` |
+| python3 + lz4 | cpio/lz4 ramdisk、脚本运行 | — |
+
+### 建议执行顺序（打包机侧，不刷机）
+
+1. **回收 CI release 子集**：`Image`、`ko/`、`strip-ko/`、`System.map`、`Module.symvers`、
+   `.config`、三档 `modules.load.*`、built-modules.list。
+2. **分流双侧**：按 `ko_split.json` 的 `ram_side` / `dlkm_side` 切分；depmod 双侧各跑一次
+   （ramdisk 前缀 `/lib/modules`，dlkm 前缀 `/vendor/lib/modules`）。
+3. **vendor_dlkm 镜像**：`pack_dlkm_img.sh --release <dir> --side-list <dlkm_side.txt>
+   --factory-etc <原厂解包 etc> --strip-dir <strip-ko> --out <dir> --avb`，出裸 ext4 + 整卷。
+4. **ramdisk / vendor_boot**：`vb_ramdisk.py` 换 ko/索引 → `pack_vb.py` 拼回 vendor_boot。
+5. **boot**：`patch-boot.py` 换核（模式 A 原地覆盖；新内核更大走模式 B 重建布局）。
+6. **主 vbmeta 重组**：`rebuild_vbmeta.py --base-vbmeta <stock_vbmeta.img>
+   --dlkm-image <新 dlkm 整卷> --output <new_vbmeta.img>`（boot/vendor_boot/dtbo 的 Hash
+   条目待各自镜像重打后一并 include 更新）。
+7. **签名/校验**：签名路径定型前，vbmeta 出 NONE；真机临时引导用 `--disable-verity
+   --disable-verification` 关校验，固化须签名配套（真机环节，用户执行）。
+
 ## 待办
 - ~~vendor_dlkm.img 解包/重打~~：dm-10/dm-5 整卷已取回解包（见 artifact 两份 review），
-  布局/AVB 基线核对闭合；重打模块 `pack_dlkm_img.sh` 草案已落地并 #17 干跑通过。
-  剩余 runner 侧：feature/属主/xattr 对齐、avbtool 重建树/FEC、主 vbmeta descriptor 回写。
+  布局/AVB 基线核对闭合；重打模块 `pack_dlkm_img.sh` 已落地并干跑通过；主 vbmeta 重组
+  `rebuild_vbmeta.py` 草案本地演练通过。剩余 runner 侧：feature/属主/xattr 对齐、avbtool
+  重建树/FEC 实跑、boot/vendor_boot Hash 条目随新镜像回算。
 - depmod 双侧分流：CI 整套 depmod 仅作旁证；打包机侧按 ram_side/dlkm_side 各跑一次
   （前缀 `/lib/modules`、`/vendor/lib/modules`），待 runner depmod 解析 aarch64 ko 验证通过。
 - strip/merge/dlkm-img 草案已入仓 main；**触发 CI 编译、刷写设备仍属外部写操作，需明确确认**。
