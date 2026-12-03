@@ -245,19 +245,14 @@ jobs:
       - name: 准备 avbtool
         run: |
           set -e
-          mkdir -p "$HOME/.local/bin" reference
+          mkdir -p "$HOME/.local/bin"
           AVBTOOL_URL="https://raw.githubusercontent.com/LineageOS/android_external_avb/master/avbtool.py"
           AVBTOOL_SHA="aa080bb3dd613cbbcaea410a8cff62225811fc79a4af05613a63ec3acec7ab92"
-          # 优先仓内已留存副本; sha 不符或缺失再从 mirror 拉取对拍, 不静默换版。
-          if [ -f reference/avbtool.py ] && \
-             [ "$(sha256sum reference/avbtool.py | awk '{print $1}')" = "$AVBTOOL_SHA" ]; then
-            cp -f reference/avbtool.py /tmp/avbtool.py
-          else
-            curl -fsSL "$AVBTOOL_URL" -o /tmp/avbtool.py \
-              || { echo "::error::avbtool 下载失败"; exit 1; }
-            [ "$(sha256sum /tmp/avbtool.py | awk '{print $1}')" = "$AVBTOOL_SHA" ] \
-              || { echo "::error::avbtool sha256 不符 (期望 $AVBTOOL_SHA)"; exit 1; }
-          fi
+          # avbtool 不入私有仓; 从 LineageOS mirror 固定拉取, sha256 钉死对拍, 不静默换版。
+          curl -fsSL "$AVBTOOL_URL" -o /tmp/avbtool.py \
+            || { echo "::error::avbtool 下载失败"; exit 1; }
+          [ "$(sha256sum /tmp/avbtool.py | awk '{print $1}')" = "$AVBTOOL_SHA" ] \
+            || { echo "::error::avbtool sha256 不符 (期望 $AVBTOOL_SHA)"; exit 1; }
           printf '#!/bin/sh\nexec python3 /tmp/avbtool.py "$@"\n' > "$HOME/.local/bin/avbtool"
           chmod +x "$HOME/.local/bin/avbtool"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
