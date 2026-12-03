@@ -180,24 +180,35 @@ mke2fs -t ext4 -b "$BLOCK" -m 0 -N 320 \
 echo "::dlkm-img::ext4 数据镜像 -> $IMG ($(stat -c%s "$IMG") B)"
 
 # 5. AVB hashtree/FEC 重建（可选；runner 带 avbtool）
+#    注意：add_hashtree_footer 就地改写 --image，无 --output 参数；先复制裸 ext4 到
+#    FULL 再就地追加，保留 IMG 为裸数据镜像。哈希算法用 --hash_algorithm（--algorithm
+#    是签名算法，不传 --key 即 NONE）。FEC 依赖外部 fec 二进制，缺失时降级不生成 FEC。
 if [ "$AVB" -eq 1 ]; then
   FULL="$OUT/vendor_dlkm_full.img"
   if ! command -v avbtool >/dev/null 2>&1; then
     echo "::warning::avbtool 不可用，跳过 hashtree/FEC 重建；裸 ext4 已留存" >&2
   else
     SALT=$(openssl rand -hex 32 2>/dev/null || echo "0000000000000000000000000000000000000000000000000000000000000000")
+    cp -f "$IMG" "$FULL"
+    FEC_ARGS=()
+    if command -v fec >/dev/null 2>&1; then
+      FEC_ARGS=(--fec-num-roots 2)
+    else
+      FEC_ARGS=(--do_not_generate_fec)
+      echo "::warning::fec 二进制缺失，本次不生成 FEC；完整 FEC(roots=2) 待 runner 装 fec" >&2
+    fi
     avbtool add_hashtree_footer \
-      --image "$IMG" \
-      --partition-name vendor_dlkm \
-      --algorithm sha256 \
-      --block-size 4096 \
-      --fec-num-roots 2 \
+      --image "$FULL" \
+      --partition_name vendor_dlkm \
+      --partition_size 123109376 \
+      --hash_algorithm sha256 \
+      --block_size 4096 \
+      "${FEC_ARGS[@]}" \
       --salt "$SALT" \
-      --output "$FULL" \
       || { echo "::error::add_hashtree_footer 失败" >&2; exit 1; }
     echo "::dlkm-img::整卷(含树/FEC) -> $FULL"
     # 回读 descriptor 参数，写 manifest 供主 vbmeta 回写
-    avbtool info_image --image "$FULL" --show-hash-tree >> "$OUT/avb_manifest.txt" 2>&1 \
+    avbtool info_image --image "$FULL" >> "$OUT/avb_manifest.txt" 2>&1 \
       || echo "::warning::info_image 回读失败" >&2
   fi
 else
