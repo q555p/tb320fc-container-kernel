@@ -28,7 +28,7 @@
 #                      #                modules.load.vendor_dlkm、System.map）
 #     --side-list      dlkm 侧裸名清单（一行一个，无 .ko 后缀；取自 ko_split.json
 #                      #                的 dlkm_side）
-#     --strip-dir      strip 后 ko 目录（优先）；逐 ko 缺名回退 release/ko/（raw）
+#     --strip-dir      strip 后 ko 目录（优先）；缺省回退 release/ko/（raw）
 #     --factory-blocklist 原厂 modules.blocklist（打包机侧参照，不进 CI 树）
 #     --out            输出目录（stage/、ext4.img、可选 full.img、manifest）
 #     --avb            调 avbtool 追加 hashtree/FEC/footer；缺省只出裸 ext4
@@ -53,9 +53,12 @@
 #   - inode 时间戳原厂为 2009-01-01 规范时间；不影响启动，可选对齐。
 #
 # 降级纪律：avbtool / depmod 缺失只 warning 跳过，不阻断数据镜像产出。
+# 硬闸门（默认失败即退出，--allow-degraded 可降级为 warning，产物标 degraded 不得上真机）:
+#   - /etc 元数据来源缺失；- chown 0:0 失败；- SELinux xattr 写入失败；
+#   - 打镜像后 debugfs 回读属主/label 不符。
 set -u
 
-REL=""; SIDE=""; STRIP=""; BLK=""; OUT=""; ETC=""; AVB=0; CAP=121085952
+REL=""; SIDE=""; STRIP=""; BLK=""; OUT=""; ETC=""; AVB=0; DEGRADED=0; CAP=121085952
 while [ $# -gt 0 ]; do
   case "$1" in
     --release) REL="$2"; shift 2;;
@@ -65,10 +68,22 @@ while [ $# -gt 0 ]; do
     --factory-etc) ETC="$2"; shift 2;;
     --out) OUT="$2"; shift 2;;
     --avb) AVB=1; shift;;
-    --img-cap) CAP="$2"; shift;;
+    --allow-degraded) DEGRADED=1; shift;;
+    --img-cap) CAP="$2"; shift 2;;
     *) echo "::error::未知参数 $1" >&2; exit 1;;
   esac
 done
+
+# 硬闸门：degraded 下降级为 warning 并打标；否则 error 退出。
+gate() {
+  # $1=消息  $2=诊断标签
+  if [ "$DEGRADED" -eq 1 ]; then
+    echo "::warning::[degraded] $1" >&2
+  else
+    echo "::error::$1" >&2
+    exit 1
+  fi
+}
 
 [ -n "$REL" ] && [ -d "$REL" ] || { echo "::error::--release 目录缺失" >&2; exit 1; }
 [ -n "$SIDE" ] && [ -f "$SIDE" ] || { echo "::error::--side-list 缺失" >&2; exit 1; }
@@ -151,32 +166,50 @@ fi
 #     降级 warning，staging 不带 /etc（不阻塞镜像产出）。
 #     属主/selinux xattr 由下方 2b/2c 段对整个 staging 递归覆盖。
 ETC_SRC="$ETC"
-if [ -n "$ETC_SRC" ] && [ -d "$ETC_SRC" ]; then
+if [ -n "$ETC_SRC" ] && [ -d "$ETC_SRC" ] && [ -n "$(ls -A "$ETC_SRC" 2>/dev/null)" ]; then
   mkdir -p "$OUT/stage/etc"
   cp -f "$ETC_SRC/"* "$OUT/stage/etc/" 2>/dev/null || true
+  # NOTICE.xml.gz 为空 license 占位（64B 明文 <licenses>），二进制不入仓；现场 gzip 生成。
+  # fs_config_dirs/files 原厂为 0B 空表，亦现场 touch，不入库（MCP 不接受空内容文件）。
+  OUT_ETC="$OUT/stage/etc" python3 - <<'PY'
+import gzip, os
+etc = os.environ['OUT_ETC']
+for empty in ('fs_config_dirs', 'fs_config_files'):
+    p = os.path.join(etc, empty)
+    if not os.path.exists(p):
+        open(p, 'w').close()
+notice = os.path.join(etc, 'NOTICE.xml.gz')
+if not os.path.exists(notice):
+    xml = '<?xml version="1.0" encoding="utf-8"?>\n<licenses>\n\n\n</licenses>\n'
+    with gzip.open(notice, 'wt', encoding='utf-8') as f:
+        f.write(xml)
+PY
   echo "::dlkm-img::/etc 元数据 <- $ETC_SRC ($(ls -1 "$OUT/stage/etc" | wc -l) 项)"
 else
-  echo "::warning::未提供 /etc 元数据来源（--factory-etc），staging 不带 /etc" >&2
+  gate "未提供 /etc 元数据来源（--factory-etc），staging 不带 /etc；真机不可用" "etc"
 fi
 
-# 2b. 属主对齐原厂 root/root（0:0）；非 root 构建环境 chown 失败降级 warning，不阻断
-if command -v chown >/dev/null 2>&1; then
+# 2b. 属主对齐原厂 root/root（0:0）；须 root 执行。非 root / chown 失败硬闸门。
+if [ "$(id -u)" != "0" ]; then
+  gate "当前非 root（uid=$(id -u)），无法 chown 0:0；打包步须以 root 执行（sudo -E）" "chown"
+elif command -v chown >/dev/null 2>&1; then
   chown -R 0:0 "$OUT/stage" 2>/dev/null \
-    || echo "::warning::chown 0:0 失败（需 root），文件保留构建属主，runner 以 root 重跑" >&2
+    || gate "chown 0:0 失败（需 root），文件保留构建属主" "chown"
+else
+  gate "chown 不可用，无法对齐属主 0:0" "chown"
 fi
 
 # 2c. SELinux xattr 对齐原厂：security.selinux = u:object_r:vendor_file:s0（ko 与目录同标签，
 #     原值 26 B 含结尾 NUL）。security.* xattr 需 root/CAP_SYS_ADMIN；优先 setfattr，
-#     缺 attr 包时用 Python os.setxattr 兜底；均失败则降级 warning，可由 init restorecon 恢复。
+#     缺 attr 包时用 Python os.setxattr 兜底；任一失败走硬闸门（不依赖 init restorecon）。
 SELINUX_LABEL="u:object_r:vendor_file:s0"
+xattr_fail=0
 if command -v setfattr >/dev/null 2>&1; then
-  find "$OUT/stage" -depth -print0 | while IFS= read -r -d '' p; do
-    setfattr -n security.selinux -v "$SELINUX_LABEL" "$p" 2>/dev/null
-  done \
-  || echo "::warning::setfattr selinux 失败（需 root/CAP_SYS_ADMIN），runner 以 root 重跑或由 init 上下文恢复" >&2
+  while IFS= read -r -d '' p; do
+    setfattr -n security.selinux -v "$SELINUX_LABEL" "$p" 2>/dev/null || xattr_fail=1
+  done < <(find "$OUT/stage" -depth -print0)
 elif command -v python3 >/dev/null 2>&1; then
-  LABEL="$SELINUX_LABEL" OUT_STAGE="$OUT/stage" python3 - <<'PY' || \
-    echo "::warning::python setxattr selinux 失败（需 root/CAP_SYS_ADMIN），runner 以 root 重跑或由 init 上下文恢复" >&2
+  LABEL="$SELINUX_LABEL" OUT_STAGE="$OUT/stage" python3 - <<'PY' || xattr_fail=1
 import os, sys
 label = os.environ['LABEL'].encode() + b'\0'
 root = os.environ['OUT_STAGE']
@@ -188,11 +221,13 @@ for dirpath, dirnames, filenames in os.walk(root, topdown=False):
         except OSError:
             failed = True
 if failed:
-    sys.stderr.write('::warning::部分路径 setxattr 失败（需 root/CAP_SYS_ADMIN）\n')
+    sys.stderr.write('::error::部分路径 setxattr 失败（需 root/CAP_SYS_ADMIN）\n')
+    sys.exit(1)
 PY
 else
-  echo "::warning::setfattr/python 均不可用，SELinux xattr 留 runner/init 处理" >&2
+  xattr_fail=1
 fi
+[ "$xattr_fail" -eq 0 ] || gate "SELinux xattr 写入失败（需 root/CAP_SYS_ADMIN）；若 mke2fs -d 带不住 security.*，改 e2fsdroid 分支" "xattr"
 
 # 3. 容量闸门（块占用，4K 对齐）
 stage_bytes=$(du -sb "$OUT/stage" | awk '{print $1}')
@@ -224,6 +259,56 @@ mke2fs -t ext4 -b "$BLOCK" -m 0 -N 384 \
   -L vendor_dlkm -d "$OUT/stage" -F "$IMG" "$blocks" >/dev/null 2>&1 \
   || { echo "::error::mke2fs 失败" >&2; exit 1; }
 echo "::dlkm-img::ext4 数据镜像 -> $IMG ($(stat -c%s "$IMG") B)"
+
+# 4.5 镜像回读校验：mke2fs -d 之后用 debugfs 读回 inode，核对属主 0:0 与 SELinux label。
+#     这是验证 -d 是否真正携带属主/security.* xattr 的唯一闭环；不符则硬闸门。
+if ! command -v debugfs >/dev/null 2>&1; then
+  gate "debugfs 不可用，无法回读校验镜像属主/上下文" "verify"
+else
+  IMG="$IMG" SELINUX_LABEL="$SELINUX_LABEL" python3 - <<'PY' || gate "镜像回读校验未通过（属主/SELinux context 不符）；若 -d 带不住 security.*，切 e2fsdroid 分支" "verify"
+import os, re, subprocess, sys
+img = os.environ['IMG']
+label = os.environ['SELINUX_LABEL']
+
+def dbgfs(cmd):
+    r = subprocess.run(['debugfs', '-R', cmd, img], capture_output=True, text=True)
+    return r.stdout + r.stderr
+
+def ls_names(path):
+    out = dbgfs(f'ls {path}')
+    names = []
+    for line in out.splitlines():
+        m = re.search(r'\)\s+([^\s]+)$', line.strip())
+        if m and m.group(1) not in ('.', '..'):
+            names.append(m.group(1))
+    return names
+
+paths = ['/lib', '/lib/modules', '/etc']
+for n in ls_names('/lib/modules'):
+    paths.append('/lib/modules/' + n)
+for n in ls_names('/etc'):
+    paths.append('/etc/' + n)
+
+fail = []
+for p in paths:
+    st = dbgfs(f'stat {p}')
+    mu = re.search(r'User:\s+(\d+)\s+Group:\s+(\d+)', st)
+    if not mu:
+        fail.append(f'{p}: 读不到 inode 属主')
+    elif mu.group(1) != '0' or mu.group(2) != '0':
+        fail.append(f'{p}: 属主 {mu.group(1)}:{mu.group(2)} 非 0:0')
+    ea = dbgfs(f'ea_list {p}')
+    if label not in ea:
+        fail.append(f'{p}: 缺 security.selinux={label}')
+
+if fail:
+    sys.stderr.write('::error::回读校验失败条目 %d:\n' % len(fail))
+    for f in fail[:20]:
+        sys.stderr.write('  - ' + f + '\n')
+    sys.exit(1)
+print(f'::dlkm-img::回读校验通过：{len(paths)} 个路径属主 0:0、label {label}')
+PY
+fi
 
 # 5. AVB hashtree/FEC 重建（可选；runner 带 avbtool）
 #    注意：add_hashtree_footer 就地改写 --image，无 --output 参数；先复制裸 ext4 到
