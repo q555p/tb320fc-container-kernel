@@ -277,10 +277,11 @@ def dbgfs(cmd):
 def ls_names(path):
     out = dbgfs(f'ls {path}')
     names = []
-    for line in out.splitlines():
-        m = re.search(r'\)\s+([^\s]+)$', line.strip())
-        if m and m.group(1) not in ('.', '..'):
-            names.append(m.group(1))
+    # debugfs 一行平铺多个条目（inode (mode) name ...），须全局匹配，不能只取行末。
+    for m in re.finditer(r'\)\s+([^\s]+)', out):
+        name = m.group(1)
+        if name not in ('.', '..'):
+            names.append(name)
     return names
 
 paths = ['/lib', '/lib/modules', '/etc']
