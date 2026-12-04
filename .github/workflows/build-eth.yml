@@ -197,14 +197,17 @@ jobs:
           SIDE: ${{ env.SIDE }}
           STRIP: ${{ env.REL }}/strip-ko
           BLK: reference/modules.blocklist
+          ETC: reference/dlkm-etc
           OUT: route-b/out-b/package
         run: |
           chmod +x route-b/pack/pack_dlkm_img.sh
-          ./route-b/pack/pack_dlkm_img.sh \
+          # 属主 0:0 与 security.* xattr 须 root/CAP_SYS_ADMIN；sudo -E 保留 REL/SIDE 等 env。
+          sudo -E ./route-b/pack/pack_dlkm_img.sh \
             --release "$REL" \
             --side-list "$SIDE" \
             --strip-dir "$STRIP" \
             --factory-blocklist "$BLK" \
+            --factory-etc "$ETC" \
             --out "$OUT" \
             --avb
 
