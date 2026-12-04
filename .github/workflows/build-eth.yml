@@ -149,6 +149,11 @@ jobs:
                 > "$HOME/.local/bin/avbtool"
               chmod +x "$HOME/.local/bin/avbtool"
               echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+              # 打包步以 sudo -E 运行；sudoers secure_path 不含 ~/.local/bin，
+              # -E 也不保留 PATH，导致 sudo 内 command -v avbtool 落空。同步装到
+              # /usr/local/bin（secure_path 内），供 sudo 环境直接命中。
+              sudo cp "$HOME/.local/bin/avbtool" /usr/local/bin/avbtool
+              sudo chmod +x /usr/local/bin/avbtool
               avbtool version || echo "::warning::avbtool 自检未过"
             else
               echo "::warning::avbtool sha256 不符 (got $got), 删除并降级; 期望 $AVBTOOL_SHA"
