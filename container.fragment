@@ -1,4 +1,10 @@
-# TB320FC 容器支持 GKI fragment —— v5（补 SQUASHFS；附容器缺口取舍注释）
+# TB320FC 容器支持 GKI fragment —— v6
+# v6 变更: 追加「早期启动驱动内建段」(72 符号 =y)。缘起 r26 首验卡第一屏, 归因确认:
+#   99 族早期驱动在原厂 vendor_boot first-stage ramdisk 以 5.10.233 vermagic 加载, 被
+#   新核 5.10.260 拒载, UFS/时钟/引脚/PMIC probe 失败导致 early mount 失败。改为内建
+#   进 vmlinux 后不再依赖任何 ramdisk 模块, 是本轮"先能开机"的主路径。
+#   72 符号已逐个核对存在于 r26 .config 且原值均为 =m, 无无效符号。
+# v5 内容: SQUASHFS=y + 容器缺口取舍注释(见下)。
 # 目标 KMI: android12-5.10 (gen 9), 4KiB pages, aarch64
 # 基线: 原厂 boot.img 内嵌 ikconfig（5.10.233-android12-9-g9d81188ebb2f-ab178）
 # 原则: 只开编译期开关, 不改结构体/不导出新符号, 保持 KMI (kABI) 不变, vendor_dlkm 原厂模块照常加载
@@ -108,6 +114,123 @@ CONFIG_TCP_CONG_BIC=n
 CONFIG_TCP_CONG_WESTWOOD=n
 CONFIG_TCP_CONG_HTCP=n
 # CIFS(SMB) 非容器必需, 且会拉起 CRYPTO_MD4 / ALLOW_INSECURE_LEGACY / DEBUG; 已移除。
+
+# ============================================================================
+# ---- 早期启动驱动内建段 (v6, r27 开机路径) ----
+# 背景: 原厂将这 99 族早期驱动作为模块放在 vendor_boot first-stage ramdisk,
+#   其 vermagic=5.10.233, 被新核 5.10.260 拒载 → UFS/时钟/引脚/PMIC probe 失败
+#   → early mount 失败 → 卡第一屏。r26 三次同型实验都只换 boot, 未动 vendor_boot。
+# 方案: 这些驱动全部内建进 vmlinux (=y), 不再依赖 vendor_boot 模块加载。
+#   容量核算: kernel 段容量 46,991,268 B, 现用 30,435,840 B, 余 15.8 MiB;
+#   启动闭包 ko 体积约 4.7 MiB (含 GH/WALT), 内建后仍有余量, 模式 A 原地覆盖可行。
+# 验证口径: CI olddefconfig 收敛后必须逐个复核下列符号确为 =y; 若某符号因依赖
+#   不满足被降级, 补其依赖重试, 或该行删除后由模块路径兜底。
+# ============================================================================
+
+# ---- 存储路径 (UFS 本体 + PHY + inline crypto) ----
+CONFIG_SCSI_UFS_QCOM=y
+CONFIG_SCSI_UFS_CRYPTO_QTI=y
+CONFIG_PHY_QCOM_UFS=y
+CONFIG_PHY_QCOM_UFS_V4=y
+
+# ---- IOMMU / DMA 映射 (UFS DMA 前置) ----
+CONFIG_ARM_SMMU=y
+CONFIG_QCOM_IOMMU_UTIL=y
+CONFIG_QTI_IOMMU_SUPPORT=y
+CONFIG_QCOM_LAZY_MAPPING=y
+
+# ---- 时钟子系统 ----
+CONFIG_COMMON_CLK_QCOM=y
+CONFIG_QCOM_CLK_RPMH=y
+CONFIG_MSM_GCC_WAIPIO=y
+CONFIG_MSM_DISPCC_WAIPIO=y
+CONFIG_MSM_CAMCC_WAIPIO=y
+CONFIG_MSM_GPUCC_WAIPIO=y
+CONFIG_MSM_VIDEOCC_WAIPIO=y
+
+# ---- 引脚控制 ----
+CONFIG_PINCTRL_MSM=y
+CONFIG_PINCTRL_WAIPIO=y
+CONFIG_PINCTRL_QCOM_SPMI_PMIC=y
+
+# ---- RPMH / regulator 电源 ----
+CONFIG_QCOM_RPMH=y
+CONFIG_REGULATOR_RPMH=y
+CONFIG_QCOM_GDSC_REGULATOR=y
+CONFIG_REGULATOR_QTI_FIXED_VOLTAGE=y
+CONFIG_REGULATOR_STUB=y
+CONFIG_REGULATOR_PROXY_CONSUMER=y
+CONFIG_REGULATOR_DEBUG_CONTROL=y
+
+# ---- SPMI / PMIC 总线 ----
+CONFIG_SPMI_MSM_PMIC_ARB=y
+CONFIG_REGMAP_SPMI=y
+CONFIG_MFD_SPMI_PMIC=y
+CONFIG_NVMEM_SPMI_SDAM=y
+CONFIG_QCOM_SPMI_ADC5=y
+CONFIG_QCOM_SPMI_TEMP_ALARM=y
+
+# ---- 互连 / 带宽投票 ----
+CONFIG_INTERCONNECT_QCOM=y
+CONFIG_INTERCONNECT_QCOM_RPMH=y
+CONFIG_INTERCONNECT_QCOM_BCM_VOTER=y
+CONFIG_INTERCONNECT_QCOM_QOS=y
+CONFIG_INTERCONNECT_QCOM_WAIPIO=y
+
+# ---- SoC 基础 (SCM / SMEM / LLCC / 中断 / IPC / 看门狗) ----
+CONFIG_QCOM_LLCC=y
+CONFIG_QCOM_SOCINFO=y
+CONFIG_QCOM_SCM=y
+CONFIG_QCOM_SMEM=y
+CONFIG_QCOM_COMMAND_DB=y
+CONFIG_QCOM_SMP2P=y
+CONFIG_QCOM_AOSS_QMP=y
+CONFIG_QCOM_TSENS=y
+CONFIG_QCOM_PDC=y
+CONFIG_HWSPINLOCK_QCOM=y
+CONFIG_QCOM_MSM_IPCC=y
+CONFIG_QCOM_WDT_CORE=y
+CONFIG_RTC_DRV_PM8XXX=y
+CONFIG_POWER_RESET_QCOM_PON=y
+CONFIG_POWER_RESET_QCOM_REBOOT_REASON=y
+CONFIG_REBOOT_MODE=y
+
+# ---- GENI 总线 / 串口 console ----
+CONFIG_SERIAL_MSM_GENI=y
+CONFIG_SERIAL_MSM_GENI_CONSOLE=y
+CONFIG_MSM_GENI_SE=y
+CONFIG_QCOM_BAM_DMA=y
+CONFIG_I2C_MSM_GENI=y
+CONFIG_SPI_MSM_GENI=y
+
+# ---- dma-buf / 内存 / 固件加载 ----
+CONFIG_QCOM_MEM_BUF=y
+CONFIG_QCOM_MEM_BUF_DEV=y
+CONFIG_QCOM_SECURE_BUFFER=y
+CONFIG_QCOM_DMABUF_HEAPS=y
+CONFIG_QCOM_MEM_HOOKS=y
+CONFIG_QCOM_MDT_LOADER=y
+
+# ---- 加密公共层 ----
+CONFIG_QTI_CRYPTO_COMMON=y
+
+# ---- Gunyah hypervisor 通信 (本机 secure:yes, 保留组内驱动) ----
+CONFIG_GH_ARM64_DRV=y
+CONFIG_GH_CTRL=y
+CONFIG_GH_DBL=y
+CONFIG_GH_MSGQ=y
+CONFIG_GH_RM_DRV=y
+CONFIG_GH_VIRT_WATCHDOG=y
+
+# ---- 调度器 (WALT) ----
+CONFIG_SCHED_WALT=y
+
+# ---- 明示保持模块 (=m, 非启动致命项, 进 vendor_dlkm 或 vendor_boot) ----
+# 无线: CONFIG_CFG80211=m / CONFIG_MAC80211=m
+# 调试/统计: QCOM_MINIDUMP / QCOM_MEMORY_DUMP_V2 / QCOM_BWMON / QCOM_LLCC_PMU /
+#   EDAC_KRYO_ARM64 / QCOM_MEM_OFFLINE / QCOM_HUNG_TASK_ENH / QCOM_DCC_V2
+# 非 waipio 平台变体: *_DIWALI / *_CAPE / PHY_QCOM_UFS_14NM / PHY_QCOM_UFS_V3
+# SCMI 客户端 (非启动致命): QTI_SCMI_* / QTI_*_SCMI_CLIENT
 
 # ---- KernelSU 集成时由 build-local.sh 追加 ----
 # CONFIG_KSU=y
